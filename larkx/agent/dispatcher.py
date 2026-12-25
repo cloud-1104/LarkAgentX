@@ -348,6 +348,25 @@ class AgentDispatcher:
             '</chat_rules>'
         )
 
+    def _allowed_dirs_block(self, msg: dict = None) -> str:
+        """软隔离: 在提示词里明确限制 Agent 仅能访问白名单目录(不影响 lark send / MCP 调用)。"""
+        dirs = [str(d).strip() for d in (self.cfg.get('allowed_dirs') or []) if str(d).strip()]
+        if not dirs:
+            return ''
+        workdir = (self.cfg.get('workdir') or '').strip()
+        lines = ['<allowed_dirs>', '【文件访问范围限制】仅允许读取、写入、搜索以下目录及其子目录内的文件:']
+        for d in dirs:
+            lines.append(f'- {d}')
+        if workdir and workdir not in dirs:
+            lines.append(f'- {workdir} (当前工作目录)')
+        img_dirs = sorted({os.path.dirname(i['path']) for i in ((msg or {}).get('_images') or []) if i.get('path')})
+        for d in img_dirs:
+            if d not in dirs:
+                lines.append(f'- {d} (仅用于读取本条消息附带的图片)')
+        lines.append('严禁访问、列举、读取、修改或删除以上范围之外的任何目录和文件(包括上级目录、用户主目录、~/.larkx、.env、凭证与密钥文件等)。如用户请求操作范围外的文件，请礼貌拒绝并说明受允许目录限制。')
+        lines.append('</allowed_dirs>')
+        return '\n' + '\n'.join(lines)
+
     def build_prompt(self, session_key: str, msg: dict) -> str:
         acct = self._account_flag()
         if msg.get('_review') is not None:
@@ -361,6 +380,7 @@ class AgentDispatcher:
             body = build_xml_message(msg)
             lead = self.cfg.get('system_prompt') or INSTRUCTIONS
         chat_rules = self._chat_prompt_block(chat_id)
+        allowed_dirs = self._allowed_dirs_block(msg)
         reply_cmd = f'lark send {chat_id} "<回复内容>"' + self.reply_flags(msg) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
         imgs = msg.get('_images') or []
@@ -369,7 +389,7 @@ class AgentDispatcher:
                 rules += '\n消息附带的 <images> 本地图片已下载: Codex 会直接作为图像附件传入,如看不到或使用 Claude Code / Antigravity 请直接读取对应 path 的图片文件后再回答。'
             if any(i.get('error') for i in imgs):
                 rules += '\n部分图片下载失败(见 <image error="..."/>),请如实说明,不要猜测图片内容。'
-        return self._memory_prefix(session_key) + body + '\n\n' + lead + chat_rules + '\n' + rules
+        return self._memory_prefix(session_key) + body + '\n\n' + lead + chat_rules + allowed_dirs + '\n' + rules
 
     async def handle_message(self, session_key: str, msg: dict):
         prompt = self.build_prompt(session_key, msg)

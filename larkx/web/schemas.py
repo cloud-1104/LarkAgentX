@@ -45,6 +45,7 @@ class SettingsIn(BaseModel):
     # 模型名会作为命令行参数传给 agent CLI,不允许以 - 开头,免得被当成别的开关
     agent_model: str = Field('', max_length=100, pattern=r'^([A-Za-z0-9][A-Za-z0-9_.:/-]*)?$')
     workdir: str = Field('', max_length=500)
+    allowed_dirs: List[str] = Field(default_factory=list, max_length=50)
     agent_timeout: int = Field(7200, ge=0, le=86400)        # 秒;0 = 不限
     system_prompt: str = Field('', max_length=8000)
     context_scope: Literal['anchor', 'chat', 'global'] = 'anchor'

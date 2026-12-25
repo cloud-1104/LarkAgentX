@@ -233,6 +233,7 @@ class Manager:
             'agent_backend': cfg['agent_backend'],
             'agent_model': cfg['agent_model'],
             'workdir': cfg['workdir'],
+            'allowed_dirs': list(cfg.get('allowed_dirs') or []),
             'agent_timeout': cfg['agent_timeout'],
             'system_prompt': cfg['system_prompt'],
             'context_scope': cfg['context_scope'],
@@ -252,7 +253,16 @@ class Manager:
         workdir = data['workdir'].strip()
         if workdir and not os.path.isdir(workdir):
             raise ValueError(f'工作目录不存在: {workdir}')
-        data = {**data, 'workdir': workdir}
+        seen_dirs, allowed_dirs = set(), []
+        for raw in (data.get('allowed_dirs') or []):
+            d = str(raw).strip()
+            if not d or d in seen_dirs:
+                continue
+            if not os.path.isdir(d):
+                raise ValueError(f'允许访问目录不存在: {d}')
+            seen_dirs.add(d)
+            allowed_dirs.append(d)
+        data = {**data, 'workdir': workdir, 'allowed_dirs': allowed_dirs}
         accounts.update_meta(account_id, name=data['remark'].strip(), autostart=data['autostart'])
         accounts.save_settings(account_id, data)
         return {'applied': self._apply_running(account_id)}

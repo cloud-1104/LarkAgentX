@@ -170,14 +170,17 @@ class Listener:
             chat_type = msg.get('chat_type', 0)
             is_own = str(msg['from_id']) == str(auth.user_id)
             sender_key = (msg['from_id'], chat_id)
-            if sender_key not in name_cache:
-                name_cache[sender_key] = await asyncio.to_thread(client.get_user_name, msg['from_id'], chat_id)
+            if not name_cache.get(sender_key):
+                resolved_sender = await asyncio.to_thread(client.get_user_name, msg['from_id'], chat_id)
+                if resolved_sender:
+                    name_cache[sender_key] = resolved_sender
             sender_name = name_cache.get(sender_key) or ''
-            if chat_id not in name_cache:
+            if not name_cache.get(chat_id):
                 if chat_type in (2, 3):
-                    name_cache[chat_id] = await asyncio.to_thread(client.get_group_name, chat_id)
-                    if name_cache[chat_id]:
-                        st.update_chat_name(chat_id, name_cache[chat_id], chat_type)
+                    resolved_chat = await asyncio.to_thread(client.get_group_name, chat_id)
+                    if resolved_chat:
+                        name_cache[chat_id] = resolved_chat
+                        st.update_chat_name(chat_id, resolved_chat, chat_type)
                 elif chat_type == 1 and not is_own and sender_name:
                     name_cache[chat_id] = sender_name
                     st.update_chat_name(chat_id, sender_name, chat_type)

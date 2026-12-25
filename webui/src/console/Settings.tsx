@@ -239,6 +239,54 @@ function ModelPicker({ backend, installed, value, onChange }: { backend: string;
   )
 }
 
+function DirListInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const [draft, setDraft] = useState('')
+  const add = () => {
+    const dir = draft.trim()
+    if (!dir) return
+    if (!value.includes(dir)) onChange([...value, dir])
+    setDraft('')
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex gap-1.5">
+        <Input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              add()
+            }
+          }}
+          placeholder="输入允许访问的目录路径，回车或点添加"
+          className="min-w-0 flex-1 font-mono text-small"
+        />
+        <Button type="button" size="md" variant="ghost" onClick={add} disabled={!draft.trim()} className="shrink-0 ring-1 ring-line-1 ring-inset">
+          添加
+        </Button>
+      </div>
+      {value.length > 0 && (
+        <ul className="flex flex-col gap-1">
+          {value.map((d) => (
+            <li key={d} className="flex items-center gap-2 rounded-sm bg-fill-2 px-2.5 py-1.5 font-mono text-caption text-fg-1">
+              <span className="min-w-0 flex-1 truncate" title={d}>{d}</span>
+              <button
+                type="button"
+                aria-label={`移除 ${d}`}
+                onClick={() => onChange(value.filter((x) => x !== d))}
+                className="press grid size-5 shrink-0 place-items-center rounded-sm text-fg-3 hover:bg-fill-3 hover:text-fg-1"
+              >
+                <X className="size-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 function Section({ id, title, note, children }: { id: string; title: string; note?: string; children: ReactNode }) {
   return (
     <section id={`s-${id}`} className="scroll-mt-6">
@@ -377,6 +425,9 @@ export function SettingsPage({ account: a }: { account: Account }) {
               </div>
               <Field label="工作目录（可选）" hint="Agent 在此目录下运行，可读写其中的文件。">
                 <Input value={s.workdir} onChange={(e) => set('workdir', e.target.value)} placeholder="留空用控制台所在目录" className="font-mono text-small" />
+              </Field>
+              <Field label="允许访问目录（可选）" hint="通过提示词限制 Agent 仅能读写这些目录（软隔离，不影响 lark send 和 MCP 调用）。留空表示不额外限制。">
+                <DirListInput value={s.allowed_dirs ?? []} onChange={(v) => set('allowed_dirs', v)} />
               </Field>
               <Field label="系统提示词（可选）">
                 <Textarea value={s.system_prompt} onChange={(e) => set('system_prompt', e.target.value)} placeholder="留空用内置默认" />

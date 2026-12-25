@@ -111,6 +111,7 @@ export interface Settings {
   agent_backend: string
   agent_model: string
   workdir: string
+  allowed_dirs: string[]
   agent_timeout: number
   system_prompt: string
   context_scope: string

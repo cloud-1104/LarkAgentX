@@ -20,6 +20,7 @@ DEFAULTS = {
     "agent_backend": "claude",
     "agent_model": "",
     "workdir": "",
+    "allowed_dirs": [],
     "agent_timeout": 7200,
     "system_prompt": "",
     "mark_read": True,
@@ -45,7 +46,7 @@ DEFAULTS = {
 }
 
 # 可以按账号覆盖(web 里设置)的配置项
-SETTING_KEYS = ("agent_backend", "agent_model", "workdir", "agent_timeout", "system_prompt", "context_scope", "mark_read", "reply_in_topic",
+SETTING_KEYS = ("agent_backend", "agent_model", "workdir", "allowed_dirs", "agent_timeout", "system_prompt", "context_scope", "mark_read", "reply_in_topic",
                 "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at", "triggers")
 
 TRIGGER_ENV = {
