@@ -24,6 +24,7 @@ export interface Account {
 
 export interface Meta {
   version: string
+  app_version?: string
   backends: { id: string; label: string; installed: boolean }[]
   regions: { id: string; label: string }[]
   auth_required: boolean

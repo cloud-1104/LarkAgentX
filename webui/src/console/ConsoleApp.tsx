@@ -82,7 +82,7 @@ function AccountMenu({ currentId, tab, onAdd }: { currentId: string; tab: TabId;
 }
 
 function Shell({ path }: { path: string }) {
-  const { accounts, loaded, error, refresh } = useConsole()
+  const { accounts, meta, loaded, error, refresh } = useConsole()
   const route = parse(path)
   const [adding, setAdding] = useState(false)
   const account = accounts.find((a) => a.id === route.id)
@@ -150,7 +150,15 @@ function Shell({ path }: { path: string }) {
           </>
         )}
         <div className="absolute left-1/2 hidden -translate-x-1/2 min-[960px]:block">{nav}</div>
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {(meta?.app_version || meta?.version) && (
+            <span
+              title={meta?.app_version ? `版本 v${meta.app_version}（核心 ${meta.version}）` : `v${meta?.version}`}
+              className="rounded-full bg-fill-2 px-2 py-0.5 font-mono text-caption text-fg-3 tabular"
+            >
+              v{meta?.app_version || meta?.version}
+            </span>
+          )}
           <a href={REPO_URL} target="_blank" rel="noreferrer" aria-label="GitHub" className={btn('ghost', 'icon')}>
             <GithubIcon />
           </a>

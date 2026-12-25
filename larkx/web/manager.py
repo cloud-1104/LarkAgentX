@@ -693,9 +693,10 @@ class Manager:
         return res
 
     def meta(self) -> dict:
-        from .. import __version__
+        from .. import __app_version__, __version__
         return {
             'version': __version__,
+            'app_version': __app_version__,
             'backends': [{'id': k, 'label': v['label'], 'installed': (not v['binary']) or bool(shutil.which(v['binary']))}
                          for k, v in BACKENDS.items()],
             'regions': [{'id': r.name, 'label': r.label} for r in REGIONS.values()],
