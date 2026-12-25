@@ -25,6 +25,10 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     async def meta():
         return {**mgr.meta(), 'auth_required': auth_required}
 
+    @r.get('/update')
+    async def update(refresh: bool = False):
+        return await asyncio.to_thread(mgr.check_update, refresh)
+
     @r.get('/runtimes')
     async def runtimes():
         # 起子进程查版本会阻塞,放线程里跑,别卡住事件循环

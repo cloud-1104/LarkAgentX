@@ -82,6 +82,7 @@ class Manager:
         self._profile_tried = {}
         self._runtime_cache = {}
         self._models_cache = {}
+        self._update_cache = {}
         self._names = {}
         self._loop = None
         self._sink_id = logger.add(self.logs.sink, level='INFO', format='{message}')
@@ -691,6 +692,68 @@ class Manager:
         res = list_models(backend)
         self._models_cache[backend] = (now, res)
         return res
+
+    def check_update(self, refresh: bool = False) -> dict:
+        """检查 GitHub Releases 是否有新版本(缓存 10 分钟;refresh=True 强制重拉)。"""
+        import requests as _req
+        from .. import __app_version__, __update_repo__
+        now = time.time()
+        cached = self._update_cache.get('v')
+        if not refresh and cached and now - cached[0] < 600:
+            return cached[1]
+        repo_url = f'https://github.com/{__update_repo__}'
+        releases_url = f'{repo_url}/releases'
+        base = {
+            'current': __app_version__,
+            'latest': '',
+            'has_update': False,
+            'url': releases_url,
+            'download_url': '',
+            'asset_name': '',
+            'notes': '',
+            'published_at': '',
+            'releases_url': releases_url,
+            'repo_url': repo_url,
+            'error': '',
+        }
+
+        def _ver(v: str) -> tuple:
+            parts = []
+            for p in str(v or '').strip().lstrip('vV').split('.'):
+                m = re.match(r'\d+', p)
+                parts.append(int(m.group(0)) if m else 0)
+            return tuple(parts or [0])
+
+        try:
+            r = _req.get(
+                f'https://api.github.com/repos/{__update_repo__}/releases/latest',
+                headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'LarkAgentX'},
+                timeout=8,
+            )
+            if r.status_code == 404:
+                base['error'] = '暂无已发布的 Release 版本'
+                self._update_cache['v'] = (now, base)
+                return base
+            r.raise_for_status()
+            data = r.json() or {}
+            tag = str(data.get('tag_name') or '').strip()
+            latest = tag.lstrip('vV')
+            exe_asset = next((a for a in (data.get('assets') or []) if str(a.get('name') or '').lower().endswith('.exe')), None)
+            res = {
+                **base,
+                'latest': latest,
+                'has_update': bool(latest) and _ver(latest) > _ver(__app_version__),
+                'url': data.get('html_url') or releases_url,
+                'download_url': (exe_asset or {}).get('browser_download_url') or '',
+                'asset_name': (exe_asset or {}).get('name') or '',
+                'notes': str(data.get('body') or '')[:2000],
+                'published_at': str(data.get('published_at') or ''),
+            }
+            self._update_cache['v'] = (now, res)
+            return res
+        except Exception as e:
+            base['error'] = f'检查更新失败: {e}'
+            return base
 
     def meta(self) -> dict:
         from .. import __app_version__, __version__

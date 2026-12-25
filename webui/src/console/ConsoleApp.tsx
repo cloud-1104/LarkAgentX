@@ -1,10 +1,11 @@
-import { ChevronDown, Plus, Users } from 'lucide-react'
+import { ChevronDown, Download, ExternalLink, Loader2, Plus, RefreshCw, Users } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { type UpdateInfo, api } from '../api'
 import { Mark } from '../Logo'
 import { NavPills } from '../NavPills'
 import { Link, navigate } from '../router'
 import { ConsoleProvider, ThemeToggle, useConsole } from '../store'
-import { AccountAvatar, Dialog, Empty, GithubIcon, MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger, REPO_URL, StateDot, btn, cn, stateLabel } from '../ui'
+import { AccountAvatar, Button, Dialog, Empty, GithubIcon, MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger, REPO_URL, StateDot, btn, cn, stateLabel } from '../ui'
 import { Accounts } from './Accounts'
 import { Chats } from './Chats'
 import { LoginPanel } from './Login'
@@ -85,7 +86,22 @@ function Shell({ path }: { path: string }) {
   const { accounts, meta, loaded, error, refresh } = useConsole()
   const route = parse(path)
   const [adding, setAdding] = useState(false)
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const account = accounts.find((a) => a.id === route.id)
+
+  const checkUpdate = (force = false) => {
+    setCheckingUpdate(true)
+    api<UpdateInfo>('GET', `/update${force ? '?refresh=1' : ''}`)
+      .then(setUpdateInfo)
+      .catch(() => {})
+      .finally(() => setCheckingUpdate(false))
+  }
+
+  useEffect(() => {
+    checkUpdate(false)
+  }, [])
 
   // /console 是入口: 一个账号直接进它,多个进列表;链接里的账号不存在就回列表
   useEffect(() => {
@@ -152,12 +168,20 @@ function Shell({ path }: { path: string }) {
         <div className="absolute left-1/2 hidden -translate-x-1/2 min-[960px]:block">{nav}</div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {(meta?.app_version || meta?.version) && (
-            <span
-              title={meta?.app_version ? `版本 v${meta.app_version}（核心 ${meta.version}）` : `v${meta?.version}`}
-              className="rounded-full bg-fill-2 px-2 py-0.5 font-mono text-caption text-fg-3 tabular"
+            <button
+              type="button"
+              onClick={() => { setUpdateOpen(true); if (!updateInfo) checkUpdate(false) }}
+              title={updateInfo?.has_update ? `发现新版本 v${updateInfo.latest}，点击查看` : '点击检查更新'}
+              className={cn(
+                'press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-caption tabular',
+                updateInfo?.has_update
+                  ? 'bg-accent-soft text-accent hover:bg-accent-soft/80'
+                  : 'bg-fill-2 text-fg-3 hover:bg-fill-3 hover:text-fg-1',
+              )}
             >
+              {updateInfo?.has_update && <span className="size-1.5 rounded-full bg-accent" aria-hidden="true" />}
               v{meta?.app_version || meta?.version}
-            </span>
+            </button>
           )}
           <a href={REPO_URL} target="_blank" rel="noreferrer" aria-label="GitHub" className={btn('ghost', 'icon')}>
             <GithubIcon />
@@ -169,6 +193,56 @@ function Shell({ path }: { path: string }) {
       <main className="relative mx-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-lg bg-bg shadow-raised">{page}</main>
       <Dialog open={adding} onClose={() => setAdding(false)} title="添加账号">
         {adding && <LoginPanel onDone={finishAdd} />}
+      </Dialog>
+      <Dialog open={updateOpen} onClose={() => setUpdateOpen(false)} title="版本与更新" width="max-w-md">
+        <div className="flex flex-col gap-3 text-small">
+          <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3 py-2">
+            <span className="text-fg-3">当前版本</span>
+            <span className="font-mono font-medium">v{updateInfo?.current || meta?.app_version || meta?.version}</span>
+          </div>
+          {updateInfo?.latest && (
+            <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3 py-2">
+              <span className="text-fg-3">最新版本</span>
+              <span className={cn('font-mono font-medium', updateInfo.has_update ? 'text-accent' : 'text-fg-1')}>
+                v{updateInfo.latest}{updateInfo.has_update ? '（有新版本）' : '（已是最新）'}
+              </span>
+            </div>
+          )}
+          {updateInfo?.error && (
+            <p className="rounded-sm bg-warning-soft px-3 py-2 text-caption text-warning">{updateInfo.error}</p>
+          )}
+          {updateInfo?.notes && (
+            <div className="max-h-40 overflow-y-auto rounded-sm bg-fill-2 px-3 py-2 text-caption text-fg-2 whitespace-pre-wrap">
+              {updateInfo.notes}
+            </div>
+          )}
+          <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
+            <Button type="button" variant="ghost" disabled={checkingUpdate} onClick={() => checkUpdate(true)} className="mr-auto">
+              {checkingUpdate ? <Loader2 className="spin size-3.5" /> : <RefreshCw className="size-3.5" />}
+              重新检查
+            </Button>
+            <a
+              href={updateInfo?.releases_url || 'https://github.com/cloud-1104/LarkAgentX/releases'}
+              target="_blank"
+              rel="noreferrer"
+              className={btn('ghost', 'md')}
+            >
+              <ExternalLink className="size-3.5" />
+              Releases
+            </a>
+            {updateInfo?.has_update && (
+              <a
+                href={updateInfo.download_url || updateInfo.url}
+                target="_blank"
+                rel="noreferrer"
+                className={btn('primary', 'md')}
+              >
+                <Download className="size-3.5" />
+                下载新版
+              </a>
+            )}
+          </div>
+        </div>
       </Dialog>
     </div>
   )

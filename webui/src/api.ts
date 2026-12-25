@@ -30,6 +30,20 @@ export interface Meta {
   auth_required: boolean
 }
 
+export interface UpdateInfo {
+  current: string
+  latest: string
+  has_update: boolean
+  url: string
+  download_url: string
+  asset_name: string
+  notes: string
+  published_at: string
+  releases_url: string
+  repo_url: string
+  error: string
+}
+
 export interface Runtime {
   id: string
   label: string
