@@ -3,14 +3,14 @@
 支持四种消息:
 - 文字:可以带 @,正文里写到的「@名字」就地变成真正的 @,没写到的放在最前面。
 - markdown:转成飞书富文本(post)。支持围栏代码块、标题、引用、有序和无序列表、段落,
-  行内的 **加粗**、*斜体*、`代码`(只保留文字)、[文字](链接) 和裸链接。也可以带 @。
+  行内的 **加粗**、*斜体*、`代码`、[文字](链接) 和裸链接。也可以带 @。
 - 图片、文件:先上传(见 media.py)拿到 key 再发。
 
 富文本的结构是按飞书网页版实际发出的数据确定的:
 - 根是 DOCS(22),下面挂块级元素:段落 P(3)、列表 UL(26) / OL(27) / LI(28)、引用 QUOTE(29)、代码块 CODE_BLOCK(31)。
 - 加粗、斜体是带样式(fontWeight / fontStyle)的 TEXT(1),样式同时登记进 elements.styles 和 styleRefs。
 - 链接 A(6) 用 AnchorProperty。容器元素也要带 property(空字节),innerText 必须设置,否则服务端返回 400。
-- 行内代码服务端会剔除,所以只保留文字;标题服务端会降级成段落,这里发成加粗的段落。
+- 行内代码用 CODE(30) 包裹 TEXT(1) 子节点;标题服务端会降级成段落,这里发成加粗的段落。
 """
 import re
 
@@ -18,7 +18,7 @@ from .gateway import _lark_all
 from .ids import generate_request_cid
 
 TYPE_POST, TYPE_FILE, TYPE_TEXT, TYPE_IMAGE = 2, 3, 4, 5
-TEXT, PARA, AT, LINK, DOCS, UL, OL, LI, QUOTE, CODE_BLOCK = 1, 3, 5, 6, 22, 26, 27, 28, 29, 31
+TEXT, PARA, AT, LINK, DOCS, UL, OL, LI, QUOTE, CODE, CODE_BLOCK = 1, 3, 5, 6, 22, 26, 27, 28, 29, 30, 31
 BOLD = ('fontWeight', 'bold')
 ITALIC = ('fontStyle', 'italic')
 ANCHOR_CUSTOM = 3   # AnchorProperty.Scene.CUSTOM_EDIT:自定义文字的链接
@@ -66,7 +66,7 @@ def inline_tokens(text: str, styles=()):
         if i % 2 == 0:
             yield 'text', part, '', styles
         elif part.startswith('`'):
-            yield 'text', part[1:-1], '', styles
+            yield 'code', part[1:-1], '', styles
         elif part.startswith('**'):
             yield from inline_tokens(part[2:-2], styles + (BOLD,))
         elif part.startswith('*'):
@@ -173,6 +173,10 @@ class _RichText:
                 prop = self.E.AnchorProperty(href=url, content=s, isCustom=True, scene=ANCHOR_CUSTOM)
                 ids.append(self.node(LINK, prop.SerializeToString(), styles=styles))
                 self.inner.append(s)
+            elif kind == 'code':
+                eid = self.node(CODE, b'')
+                self.rich.elements.dictionary[eid].childIds.append(self.text(s, styles))
+                ids.append(eid)
             else:
                 for k, v in _split_mentions(s, self.mentions):
                     ids.append(self.at(v) if k == 'at' else self.text(v, styles))

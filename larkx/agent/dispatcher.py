@@ -381,7 +381,7 @@ class AgentDispatcher:
             lead = self.cfg.get('system_prompt') or INSTRUCTIONS
         chat_rules = self._chat_prompt_block(chat_id)
         allowed_dirs = self._allowed_dirs_block(msg)
-        reply_cmd = f'lark send {chat_id} "<回复内容>"' + self.reply_flags(msg) + acct
+        reply_cmd = f'lark send {chat_id} -m "<回复内容>"' + self.reply_flags(msg) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
         imgs = msg.get('_images') or []
         if imgs:
