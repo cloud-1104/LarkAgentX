@@ -450,7 +450,7 @@ def cmd_history(args):
 
 
 def cmd_download(args):
-    from .media import download, extract_resource_key, message_resource_url
+    from .media import download, extract_images, extract_resource_key, message_resource_url
     auth = LarkAuth(args.account)
     auth.require_valid()
     file_host = auth.region.file_host
@@ -476,7 +476,18 @@ def cmd_download(args):
             return 1
         r = rows[-1]
         msg = {'msg_id': r.msg_id, 'chat_id': r.chat_id, 'msg_type': r.msg_type, 'content_data': json.loads(r.content_data) if r.content_data else None}
-        key = extract_resource_key(r.msg_type, msg['content_data'] or {})
+        if r.msg_type in (5, 2, 4):
+            imgs = extract_images(r.msg_type, msg['content_data'] or {})
+            if imgs:
+                idx = max(1, int(getattr(args, 'index', 1) or 1))
+                if idx > len(imgs):
+                    print(f'消息 {args.msg_id} 只有 {len(imgs)} 张图片,没有第 {idx} 张', file=sys.stderr)
+                    return 1
+                key = imgs[idx - 1].get('key', '')
+            else:
+                key = ''
+        else:
+            key = extract_resource_key(r.msg_type, msg['content_data'] or {})
         if not key:
             print(f'消息 {args.msg_id} 类型为 {r.msg_type_name},没有可下载资源', file=sys.stderr)
             return 1
@@ -640,6 +651,7 @@ def main():
     p.add_argument('msg_id', nargs='?', help='消息 id(从本地库查资源 key)')
     p.add_argument('--key', help='直接指定资源 key(img_v3_*/file_v3_*),需配合 --chat')
     p.add_argument('--chat', help='chat_id(配合 --key 或加速本地查找)')
+    p.add_argument('--index', type=int, default=1, help='富文本多图时下载第几张(从 1 开始)')
     p.add_argument('-o', '--out', required=True, help='保存路径')
     p.set_defaults(fn=cmd_download)
     p = sub.add_parser('listen', parents=[acct], help='常驻接收消息')

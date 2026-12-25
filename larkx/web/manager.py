@@ -14,7 +14,7 @@ from loguru import logger
 
 from .. import accounts, memory, profile, tasks
 from ..agent import get_backend
-from ..agent.backend import BACKENDS
+from ..agent.backend import BACKENDS, list_models
 from ..auth import AuthExpired, LarkAuth
 from ..client import LarkClient
 from ..listener import Listener
@@ -81,6 +81,7 @@ class Manager:
         self._avatar_miss = {}
         self._profile_tried = {}
         self._runtime_cache = {}
+        self._models_cache = {}
         self._names = {}
         self._loop = None
         self._sink_id = logger.add(self.logs.sink, level='INFO', format='{message}')
@@ -601,12 +602,24 @@ class Manager:
         account_id = self.require(account_id)
         me = LarkAuth(account_id).user_id
         triggers = accounts.get_settings(account_id)['triggers']
-        out = self.storage(account_id).chat_summaries(me=me)
+        st = self.storage(account_id)
+        prompts = st.chat_prompts_map()
+        out = st.chat_summaries(me=me)
         for c in out:
             kind, ident = ('user', c['peer_id']) if c['chat_type'] == 1 and c['peer_id'] else ('chat', c['chat_id'])
             c['avatar'] = f'/api/accounts/{account_id}/avatars/{kind}/{ident}'
             c['agent_enabled'] = self._agent_enabled(triggers, c['chat_id'])
+            c['has_prompt'] = bool(prompts.get(c['chat_id']))
         return out
+
+    def chat_prompt(self, account_id: str, chat_id: str) -> dict:
+        account_id = self.require(account_id)
+        return {'chat_id': str(chat_id), 'prompt': self.storage(account_id).chat_prompt_get(chat_id)}
+
+    def set_chat_prompt(self, account_id: str, chat_id: str, prompt: str) -> dict:
+        account_id = self.require(account_id)
+        saved = self.storage(account_id).chat_prompt_set(chat_id, prompt)
+        return {'chat_id': str(chat_id), 'prompt': saved}
 
     def topics(self, account_id: str, chat_id: str) -> list:
         account_id = self.require(account_id)
@@ -646,7 +659,8 @@ class Manager:
             version = ''
             if path:
                 try:
-                    r = subprocess.run([path, '--version'], capture_output=True, timeout=8, text=True, encoding='utf-8', errors='replace')
+                    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+                    r = subprocess.run([path, '--version'], capture_output=True, timeout=8, text=True, encoding='utf-8', errors='replace', creationflags=flags)
                     text = (r.stdout or r.stderr).strip()
                     version = text.splitlines()[0][:80] if text else ''
                 except Exception:
@@ -655,6 +669,18 @@ class Manager:
                         'path': path or '', 'version': version})
         self._runtime_cache['v'] = (now, out)
         return out
+
+    def models(self, backend: str, refresh: bool = False) -> dict:
+        """获取指定后端可用的模型列表,缓存 60 秒;refresh=True 强制重拉。"""
+        if backend not in BACKENDS:
+            raise ValueError(f'未知后端: {backend}')
+        now = time.time()
+        cached = self._models_cache.get(backend)
+        if not refresh and cached and now - cached[0] < 60:
+            return cached[1]
+        res = list_models(backend)
+        self._models_cache[backend] = (now, res)
+        return res
 
     def meta(self) -> dict:
         from .. import __version__

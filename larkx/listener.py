@@ -11,7 +11,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from . import accounts, memory, tasks
+from . import accounts, media, memory, tasks
 from .agent import AgentDispatcher, get_backend
 from .agent.dispatcher import is_stale
 from .auth import AuthExpired, LarkAuth
@@ -160,6 +160,7 @@ class Listener:
             self.dispatcher = AgentDispatcher(backend, reply_fn, cfg=cfg, account_id=self.account_id, storage=st)
             self.dispatcher.denied = lambda msg: self._deny(msg, reply_fn)
             self.dispatcher.accepted = self._ack
+            self.dispatcher.prepare = self._prepare_images
         log = self.log
         name_cache = {}
 
@@ -345,6 +346,17 @@ class Listener:
             return
         anchor = msg.get('anchor') or ''
         await reply_fn(chat_id, text, anchor or None, None if anchor else msg.get('msg_id'))
+
+    async def _prepare_images(self, msg: dict):
+        """只有确定要交给 agent 的消息才按需下载图片,避免对无关群聊浪费流量和磁盘。"""
+        if not (msg.get('_raw_images') or media.extract_images(msg.get('msg_type', 0), msg.get('content_data') or {})):
+            return
+        try:
+            imgs = await asyncio.to_thread(media.download_message_images, self._auth, msg, self.account_id)
+            if imgs:
+                msg['_images'] = imgs
+        except Exception as e:
+            self.log.warning(f'准备消息图片失败 msg={msg.get("msg_id")}: {e}')
 
     def _ack(self, msg: dict):
         """收到要处理的消息先点个 👌。注意:点在别人的消息上,那条消息会变成已读。"""

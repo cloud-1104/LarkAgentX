@@ -78,3 +78,11 @@ class AgentSent(Base):
     __tablename__ = 'agent_sent'
     msg_id = Column(String(32), primary_key=True)
     chat_id = Column(String(32), default='')
+
+
+class ChatPrompt(Base):
+    """单个会话(群聊/私聊)的专属规则/提示词,每轮处理该会话消息时都会附上。"""
+    __tablename__ = 'chat_prompts'
+    chat_id = Column(String(32), primary_key=True)
+    prompt = Column(Text, default='')
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)

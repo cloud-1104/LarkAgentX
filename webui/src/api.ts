@@ -38,6 +38,17 @@ export interface Runtime {
   version: string
 }
 
+export interface ModelOption {
+  id: string
+  label: string
+}
+
+export interface ModelsResponse {
+  backend: string
+  source: string
+  models: ModelOption[]
+}
+
 export interface Overview {
   counts: { in: number; out: number }
   chats: number
@@ -58,6 +69,7 @@ export interface Chat {
   peer_id: string
   avatar: string
   agent_enabled: boolean
+  has_prompt?: boolean
 }
 
 export interface Topic {

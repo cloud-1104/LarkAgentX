@@ -1,8 +1,8 @@
-import { ArrowDownToLine, Eraser, Loader2, MessagesSquare, Search, Send } from 'lucide-react'
+import { ArrowDownToLine, Eraser, Loader2, MessagesSquare, ScrollText, Search, Send } from 'lucide-react'
 import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { type Account, type Chat, type Message, type Topic, api, enc } from '../api'
 import { Link, navigate } from '../router'
-import { Avatar, Button, Empty, Switch, Tag, Tip, attempt, cn, fmtDay, fmtTime, toast, typeLabel, usePoll } from '../ui'
+import { Avatar, Button, Dialog, Empty, Switch, Tag, Textarea, Tip, attempt, cn, fmtDay, fmtTime, toast, typeLabel, usePoll } from '../ui'
 
 const CHAT_TYPE: Record<number, string> = { 1: '私聊', 2: '群聊', 3: '话题群' }
 const WIDE = '(min-width: 821px)'
@@ -52,6 +52,7 @@ export function Chats({ account: a, chatId }: { account: Account; chatId: string
                   <span className="min-w-0 flex-1">
                     <span className="flex items-baseline gap-2">
                       <span className="min-w-0 flex-1 truncate text-small font-medium">{name}</span>
+                      {c.has_prompt && <ScrollText className="size-3 shrink-0 self-center text-accent" aria-label="已配置会话规则" />}
                       <span className="tabular shrink-0 text-micro text-fg-3">{fmtTime(c.last_time)}</span>
                     </span>
                     <span className="block truncate text-caption text-fg-3">{who}{c.last_content || '[消息]'}</span>
@@ -91,6 +92,10 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [pulling, setPulling] = useState(false)
+  const [promptOpen, setPromptOpen] = useState(false)
+  const [promptDraft, setPromptDraft] = useState('')
+  const [promptLoading, setPromptLoading] = useState(false)
+  const [promptSaving, setPromptSaving] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const stick = useRef(true)
   const keepFrom = useRef<number | null>(null)
@@ -188,6 +193,28 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
     await api('PUT', `${base}/agent`, { enabled })
     onChanged()
   })
+  const openPrompt = () => attempt(async () => {
+    setPromptOpen(true)
+    setPromptLoading(true)
+    try {
+      const r = await api<{ prompt: string }>('GET', `${base}/prompt`)
+      setPromptDraft(r.prompt || '')
+    } finally {
+      setPromptLoading(false)
+    }
+  })
+  const savePrompt = (text: string) => attempt(async () => {
+    setPromptSaving(true)
+    try {
+      await api('PUT', `${base}/prompt`, { prompt: text })
+      setPromptDraft(text.trim())
+      setPromptOpen(false)
+      onChanged()
+      toast(text.trim() ? '会话规则已保存，下一条消息立即生效' : '已清空会话规则')
+    } finally {
+      setPromptSaving(false)
+    }
+  })
 
   const chips: { v: string | null; label: string }[] = topics.length
     ? [{ v: null, label: '全部' }, { v: '', label: '主会话' }, ...topics.map((t) => ({ v: t.anchor, label: `${t.title || t.anchor.slice(0, 6)} · ${t.count}` }))]
@@ -205,6 +232,18 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
             Agent
             <Switch checked={chat?.agent_enabled ?? true} onChange={toggleAgent} label="这个会话启用 agent" />
           </label>
+          <Tip label={chat?.has_prompt ? '编辑本会话专属规则/提示词（已配置）' : '给本会话添加专属规则/提示词'}>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label="会话规则"
+              onClick={openPrompt}
+              className={cn(chat?.has_prompt && 'bg-accent-soft text-accent hover:bg-accent-soft/80')}
+            >
+              <ScrollText className="size-3.5" />
+              规则
+            </Button>
+          </Tip>
           <Tip label="开启新的 Agent 上下文（等同于发送 /clear）">
             <Button size="icon" variant="ghost" aria-label="开启新会话" onClick={reset}><Eraser /></Button>
           </Tip>
@@ -283,6 +322,48 @@ function Thread({ account: a, chatId, chat, onChanged }: { account: Account; cha
           </Button>
         </div>
       </div>
+      <Dialog
+        open={promptOpen}
+        onClose={() => setPromptOpen(false)}
+        title={`「${name}」专属规则`}
+        width="max-w-xl"
+      >
+        <p className="text-caption text-fg-3">
+          处理这个会话的每条消息（及本会话定时任务）时都会自动附上，保存后下一条消息立即生效，无需清空上下文或重启。
+        </p>
+        <div className="mt-3">
+          {promptLoading ? (
+            <div className="grid h-36 place-items-center rounded-sm bg-fill-2 text-fg-3">
+              <Loader2 className="spin size-5" />
+            </div>
+          ) : (
+            <Textarea
+              value={promptDraft}
+              onChange={(e) => setPromptDraft(e.target.value)}
+              rows={8}
+              maxLength={8000}
+              placeholder={'例如：\n- 需求类统一指派给默认负责人，放入「XX 需求池」\n- Bug 类需求人默认填自己\n- 涉及特定项目时归类到对应模块\n- 信息齐全时直接记录，不要重复追问'}
+              className="min-h-40 font-sans text-small"
+            />
+          )}
+        </div>
+        <div className="mt-1.5 flex items-center justify-between text-caption text-fg-3">
+          <span>{promptDraft.length} / 8000</span>
+          <span>留空保存即可清除</span>
+        </div>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          {promptDraft.trim() && (
+            <Button variant="ghost" disabled={promptSaving || promptLoading} onClick={() => void savePrompt('')} className="mr-auto text-danger hover:bg-danger-soft">
+              清空
+            </Button>
+          )}
+          <Button variant="ghost" onClick={() => setPromptOpen(false)}>取消</Button>
+          <Button variant="primary" disabled={promptSaving || promptLoading} onClick={() => void savePrompt(promptDraft)}>
+            {promptSaving ? <Loader2 className="spin" /> : null}
+            保存规则
+          </Button>
+        </div>
+      </Dialog>
     </section>
   )
 }

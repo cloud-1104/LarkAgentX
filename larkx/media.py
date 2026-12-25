@@ -3,12 +3,18 @@ import os
 import re
 import zlib
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from loguru import logger
+from . import accounts
 from .auth import LarkAuth
 from .config import load_config
 from .region import get_region
+
+MAX_AUTO_IMAGES = 10
+MAX_AUTO_IMAGE_BYTES = 20 * 1024 * 1024
+_SAFE_NAME = re.compile(r'[^\w\-.]')
 
 
 def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) -> str:
@@ -17,22 +23,114 @@ def message_resource_url(msg_id: str, key: str, chat_id: str, host: str=None) ->
     return f'{host}/download/messages/{msg_id}/keys/{key}?chat_id={chat_id}'
 
 
-def extract_resource_key(msg_type: int, content_data: dict) -> str:
+def extract_images(msg_type: int, content_data: dict) -> list:
+    """从消息 content_data 里提取图片信息列表(兼容 IMAGE 独立消息和 POST/TEXT 富文本里的 images)。"""
     if not content_data:
-        return ''
+        return []
     if msg_type == 5:
         v2 = content_data.get('imageV2') or {}
         if v2.get('imageKey'):
-            return v2['imageKey']
-        img = (content_data.get('image') or {}).get('origin') or {}
-        return img.get('key') or (content_data.get('image') or {}).get('imageKey', '')
+            width = height = 0
+            for variant in v2.get('variants') or []:
+                if variant.get('type') == 1:
+                    size = variant.get('size') or {}
+                    width, height = int(size.get('width') or 0), int(size.get('height') or 0)
+                    break
+            return [{'key': v2['imageKey'], 'alt': '', 'width': width, 'height': height, 'urls': []}]
+        origin = (content_data.get('image') or {}).get('origin') or {}
+        key = origin.get('key') or (content_data.get('image') or {}).get('imageKey', '')
+        urls = [u for u in (origin.get('urls') or []) if u]
+        if key or urls:
+            return [{'key': key, 'alt': '', 'width': int(origin.get('width') or 0), 'height': int(origin.get('height') or 0), 'urls': urls}]
+        return []
+    if msg_type in (2, 4):
+        imgs = content_data.get('images') or []
+        return [img for img in imgs if isinstance(img, dict) and (img.get('key') or img.get('urls'))]
+    return []
+
+
+def extract_resource_key(msg_type: int, content_data: dict) -> str:
+    if not content_data:
+        return ''
+    if msg_type in (5, 2, 4):
+        imgs = extract_images(msg_type, content_data)
+        return imgs[0].get('key', '') if imgs else ''
     if msg_type in (3, 15, 7, 10):
         return content_data.get('key', '')
     return ''
 
 
-def download(auth: LarkAuth, url: str, out_path: str=None, max_bytes: int=200 * 1024 * 1024):
-    with requests.get(url, cookies=auth.cookies, timeout=60, stream=True) as r:
+def detect_image_ext(data: bytes, content_type: str = '') -> str:
+    """优先按文件头魔数识别图片格式,避免服务端返回 octet-stream 时后缀不对。"""
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return '.gif'
+    if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return '.webp'
+    if data.startswith(b'BM'):
+        return '.bmp'
+    ct = (content_type or '').split(';')[0].strip().lower()
+    if ct.startswith('image/'):
+        ext = mimetypes.guess_extension(ct) or ''
+        return '.jpg' if ext == '.jpe' else (ext or '.png')
+    return ''
+
+
+def _decrypt_image_bytes(data: bytes, crypto: dict) -> bytes:
+    """飞书加密图片(AES-256-GCM / AES-CTR)。如果数据本身已是明文图片则直接原样返回。"""
+    if not crypto or detect_image_ext(data):
+        return data
+    key = crypto.get('key')
+    iv = crypto.get('iv')
+    if not isinstance(key, (bytes, bytearray)) or not isinstance(iv, (bytes, bytearray)) or not key or not iv:
+        return data
+    extra = crypto.get('extra') or b''
+    ctype = int(crypto.get('type') or 1)
+    if ctype == 1:
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            return AESGCM(bytes(key)).decrypt(bytes(iv), data, bytes(extra) if extra else None)
+        except ImportError:
+            pass
+        try:
+            from Crypto.Cipher import AES
+            if len(data) <= 16:
+                raise ValueError('加密数据长度不足')
+            cipher = AES.new(bytes(key), AES.MODE_GCM, nonce=bytes(iv))
+            if extra:
+                cipher.update(bytes(extra))
+            return cipher.decrypt_and_verify(data[:-16], data[-16:])
+        except ImportError:
+            raise ValueError('收到加密图片,但未安装解密库(请执行 pip install cryptography)')
+    if ctype == 2:
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            dec = Cipher(algorithms.AES(bytes(key)), modes.CTR(bytes(iv))).decryptor()
+            return dec.update(data) + dec.finalize()
+        except ImportError:
+            pass
+        try:
+            from Crypto.Cipher import AES
+            cipher = AES.new(bytes(key), AES.MODE_CTR, nonce=b'', initial_value=bytes(iv))
+            return cipher.decrypt(data)
+        except ImportError:
+            raise ValueError('收到加密图片,但未安装解密库(请执行 pip install cryptography)')
+    raise ValueError(f'暂不支持的图片加密类型: {ctype}')
+
+
+def media_dir(account_id: str = None, chat_id: str = '') -> Path:
+    base = accounts.home_of(account_id) / 'media'
+    if chat_id:
+        return base / _SAFE_NAME.sub('_', str(chat_id))
+    return base
+
+
+def download(auth: LarkAuth, url: str, out_path: str=None, max_bytes: int=200 * 1024 * 1024, use_cookies: bool=True):
+    cookies = auth.cookies if use_cookies else None
+    with requests.get(url, cookies=cookies, timeout=60, stream=True) as r:
         r.raise_for_status()
         content_type = r.headers.get('content-type', '')
         if not out_path:
@@ -51,6 +149,65 @@ def download(auth: LarkAuth, url: str, out_path: str=None, max_bytes: int=200 * 
                 if n > max_bytes:
                     raise ValueError('文件过大')
         return (out_path, content_type, n)
+
+
+def _fetch_image_bytes(auth: LarkAuth, msg_id: str, chat_id: str, spec: dict, max_bytes: int) -> tuple:
+    key = spec.get('key') or ''
+    urls = []
+    if key:
+        urls.append((message_resource_url(msg_id, key, chat_id, host=auth.region.file_host), True))
+    file_host = urlparse(auth.region.file_host).hostname
+    for u in (spec.get('urls') or []):
+        same_host = bool(file_host and urlparse(u).hostname == file_host)
+        urls.append((u, same_host))
+    last_err = None
+    for url, with_cookies in urls:
+        try:
+            data, content_type = download(auth, url, out_path=None, max_bytes=max_bytes, use_cookies=with_cookies)
+            data = _decrypt_image_bytes(data, spec.get('crypto'))
+            ext = detect_image_ext(data, content_type)
+            if not ext:
+                raise ValueError(f'下载内容不是有效图片 (content-type={content_type or "unknown"}, {len(data)} bytes)')
+            return data, ext
+        except Exception as e:
+            last_err = e
+    raise last_err or ValueError('没有可用的图片下载地址')
+
+
+def download_message_images(auth: LarkAuth, msg: dict, account_id: str=None, max_images: int=MAX_AUTO_IMAGES, max_bytes: int=MAX_AUTO_IMAGE_BYTES) -> list:
+    """下载一条消息里的图片到本地目录,返回 [{path, key, width, height, alt, size}] 或带 error 的失败项。"""
+    specs = msg.get('_raw_images') or extract_images(msg.get('msg_type', 0), msg.get('content_data') or {})
+    if not specs:
+        return []
+    msg_id = str(msg.get('msg_id') or '')
+    chat_id = str(msg.get('chat_id') or '')
+    out_dir = media_dir(account_id or auth.account_id, chat_id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_mid = _SAFE_NAME.sub('_', msg_id) or 'msg'
+    results = []
+    for idx, spec in enumerate(specs[:max_images], 1):
+        key = spec.get('key') or ''
+        entry = {'key': key, 'alt': spec.get('alt') or '', 'width': int(spec.get('width') or 0), 'height': int(spec.get('height') or 0)}
+        existing = list(out_dir.glob(f'{safe_mid}_{idx}.*'))
+        if existing and existing[0].is_file() and existing[0].stat().st_size > 0:
+            entry['path'] = str(existing[0])
+            entry['size'] = existing[0].stat().st_size
+            results.append(entry)
+            continue
+        try:
+            data, ext = _fetch_image_bytes(auth, msg_id, chat_id, spec, max_bytes=max_bytes)
+            dest = out_dir / f'{safe_mid}_{idx}{ext}'
+            tmp = dest.with_suffix(dest.suffix + '.tmp')
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            entry['path'] = str(dest)
+            entry['size'] = len(data)
+            logger.info(f'已下载图片: {dest} ({len(data)} bytes)')
+        except Exception as e:
+            logger.warning(f'下载图片失败 msg={msg_id} key={key}: {e}')
+            entry['error'] = str(e)
+        results.append(entry)
+    return results
 
 
 def download_message_resource(auth: LarkAuth, msg: dict, out_path: str=None):

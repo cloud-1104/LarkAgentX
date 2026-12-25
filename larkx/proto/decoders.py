@@ -138,20 +138,179 @@ def extract_rich_text(rich_text_dict):
     return text.strip()
 
 
+def _crypto_from_proto(crypto) -> dict:
+    if not crypto or not getattr(crypto, 'cipher', None):
+        return None
+    cip = crypto.cipher
+    # proto_pb2.Crypto.Cipher 用 key/iv/extra;lark.entities.Cipher 用 secret/nonce/additionalData
+    key = bytes(getattr(cip, 'key', None) or getattr(cip, 'secret', None) or b'')
+    iv = bytes(getattr(cip, 'iv', None) or getattr(cip, 'nonce', None) or b'')
+    if not key or not iv:
+        return None
+    extra = bytes(getattr(cip, 'extra', None) or getattr(cip, 'additionalData', None) or b'')
+    return {
+        'type': int(crypto.type or 1),
+        'key': key,
+        'iv': iv,
+        'extra': extra,
+    }
+
+
+def _image_from_property(prop_bytes: bytes) -> dict:
+    if not prop_bytes:
+        return None
+    E = _lark_all().entities.RichTextElement
+    ip = E.ImageProperty.FromString(prop_bytes)
+    img_set = ip.image if ip.HasField('image') else None
+    key = ip.originKey or (img_set.imageKey if img_set else '') or ip.middleKey or ip.thumbKey or ip.token or ''
+    urls = [u for u in ip.urls if u]
+    if not key and not urls:
+        return None
+    width = int(ip.originWidth or ip.width or 0)
+    height = int(ip.originHeight or ip.height or 0)
+    if (not width or not height) and img_set and img_set.images:
+        for attr in img_set.images:
+            size = getattr(attr, 'attribute', None) or attr
+            aw = int(getattr(size, 'width', 0) or 0)
+            ah = int(getattr(size, 'height', 0) or 0)
+            if aw and ah:
+                width, height = aw, ah
+                break
+    crypto = _crypto_from_proto(img_set.crypto) if (img_set and img_set.HasField('crypto')) else None
+    if not crypto and ip.HasField('cipher') and ip.cipher.secret and ip.cipher.nonce:
+        crypto = {
+            'type': enum_to_int(ip.cipherType) or 1,
+            'key': bytes(ip.cipher.secret),
+            'iv': bytes(ip.cipher.nonce),
+            'extra': bytes(ip.cipher.additionalData or b''),
+        }
+    out = {'key': key, 'alt': ip.alt or '', 'width': width, 'height': height, 'urls': urls}
+    if crypto:
+        out['crypto'] = crypto
+    return out
+
+
+def extract_rich_text_images(rich_text_dict, extra_image_ids=None) -> list:
+    """从 richText 元素树按文档顺序提取所有图片(tag=2)。返回的项可能含 crypto 原始字节,入库前需剔除。"""
+    if not isinstance(rich_text_dict, dict):
+        return []
+    dictionary = (rich_text_dict.get('elements') or {}).get('dictionary') or {}
+    if not isinstance(dictionary, dict):
+        return []
+    images, seen_nodes, seen_keys = [], set(), set()
+
+    def add_node(node_id):
+        if node_id in seen_nodes or not isinstance(dictionary.get(node_id), dict):
+            return
+        seen_nodes.add(node_id)
+        v = dictionary[node_id]
+        if enum_to_int(v.get('tag', 1)) == 2 and v.get('property'):
+            try:
+                spec = _image_from_property(v['property'])
+                if spec:
+                    dedup_key = spec['key'] or tuple(spec['urls'])
+                    if dedup_key not in seen_keys:
+                        seen_keys.add(dedup_key)
+                        images.append(spec)
+            except Exception:
+                pass
+        for child in v.get('childIds') or []:
+            add_node(child)
+
+    roots = [k for k in (rich_text_dict.get('elementIds') or []) if k in dictionary]
+    for k in (extra_image_ids or []):
+        if k in dictionary and k not in roots:
+            roots.append(k)
+    listed = set(roots)
+    roots += [k for k in sorted(dictionary, key=lambda x: int(x) if str(x).isdigit() else 0) if k not in listed]
+    for root in roots:
+        add_node(root)
+    return images
+
+
+def _public_images(images: list) -> list:
+    """剔除 crypto 原始字节,只保留可安全写入 JSON / 数据库的元数据。"""
+    return [
+        {k: v for k, v in img.items() if k != 'crypto'}
+        for img in (images or [])
+    ]
+
+
+def extract_message_images(message_type: int, content_bytes: bytes) -> list:
+    """提取消息里所有图片(含独立 IMAGE 消息和 POST/TEXT 富文本里的内嵌图片),保留解密所需的原始字节。"""
+    if not content_bytes:
+        return []
+    try:
+        if message_type == 5:
+            ic = P.ImageContent()
+            ic.ParseFromString(content_bytes)
+            if ic.HasField('imageV2') and ic.imageV2.imageKey:
+                v2 = ic.imageV2
+                width = height = 0
+                for variant in v2.variants:
+                    if variant.type == 1 and variant.HasField('size'):
+                        width, height = int(variant.size.width or 0), int(variant.size.height or 0)
+                        break
+                spec = {'key': v2.imageKey, 'alt': '', 'width': width, 'height': height, 'urls': []}
+                crypto = _crypto_from_proto(v2.crypto) if v2.HasField('crypto') else None
+                if crypto:
+                    spec['crypto'] = crypto
+                return [spec]
+            origin = ic.image.origin if (ic.HasField('image') and ic.image.HasField('origin')) else None
+            key = (origin.key if origin else '') or (ic.image.imageKey if ic.HasField('image') else '')
+            urls = [u for u in (origin.urls if origin else []) if u]
+            if key or urls:
+                spec = {
+                    'key': key,
+                    'alt': '',
+                    'width': int(origin.width or 0) if origin else 0,
+                    'height': int(origin.height or 0) if origin else 0,
+                    'urls': urls,
+                }
+                crypto = _crypto_from_proto(origin.crypto) if (origin and origin.HasField('crypto')) else None
+                if crypto:
+                    spec['crypto'] = crypto
+                return [spec]
+            return []
+        if message_type == 2:
+            pc = P.PostContent()
+            pc.ParseFromString(content_bytes)
+            d = protobuf_to_dict(pc)
+            rt = d.get('richText') or {}
+            return extract_rich_text_images(rt, rt.get('imageIds'))
+        if message_type == 4:
+            tc = P.TextContent()
+            tc.ParseFromString(content_bytes)
+            d = protobuf_to_dict(tc)
+            rt = d.get('richText') or {}
+            return extract_rich_text_images(rt, rt.get('imageIds'))
+    except Exception:
+        return []
+    return []
+
+
 def decode_message_content(message_type, content_bytes):
     try:
         if message_type == 4:
             tc = P.TextContent()
             tc.ParseFromString(content_bytes)
             d = protobuf_to_dict(tc)
-            text = extract_rich_text(d.get('richText', {})) or d.get('text', '')
+            rt = d.get('richText') or {}
+            imgs = _public_images(extract_rich_text_images(rt, rt.get('imageIds')))
+            if imgs:
+                d['images'] = imgs
+            text = extract_rich_text(rt) or d.get('text', '')
             return (text, d)
         if message_type == 2:
             pc = P.PostContent()
             pc.ParseFromString(content_bytes)
             d = protobuf_to_dict(pc)
+            rt = d.get('richText') or {}
+            imgs = _public_images(extract_rich_text_images(rt, rt.get('imageIds')))
+            if imgs:
+                d['images'] = imgs
             title = d.get('title', '')
-            text = extract_rich_text(d.get('richText', {})) or d.get('text', '')
+            text = extract_rich_text(rt) or d.get('text', '')
             return (f'[富文本] {title}\n{text}'.strip(), d)
         if message_type == 5:
             ic = P.ImageContent()
@@ -335,13 +494,17 @@ def message_dict(v: dict, at_me: bool = False, thread_chat: bool = False, chat_i
     message_type = enum_to_int(v.get('type', 0))
     chat_type = enum_to_int(v.get('chatType', 0))
     summary, data = decode_message_content(message_type, v.get('content', b''))
+    raw_images = extract_message_images(message_type, v.get('content', b''))
     root_id = v.get('rootId') or ''
     scope, anchor = resolve_scope(v.get('id'), message_type, chat_type, root_id, v.get('threadId') or '', thread_chat)
-    return {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': MSG_TYPE_NAMES.get(message_type, str(message_type)),
+    msg = {'msg_id': v.get('id'), 'msg_type': message_type, 'msg_type_name': MSG_TYPE_NAMES.get(message_type, str(message_type)),
             'from_id': v.get('fromId'), 'chat_id': v.get('chatId') or v.get('channelId') or str(chat_id), 'chat_type': chat_type,
             'chat_type_name': CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'at_me': at_me,
             'root_id': root_id, 'parent_id': v.get('parentId') or '', 'cid': v.get('cid') or '', 'position': v.get('position'),
             'create_time': v.get('createTime'), 'content': summary, 'content_data': data}
+    if raw_images:
+        msg['_raw_images'] = raw_images
+    return msg
 
 
 def batch_copy_messages(payload: bytes) -> tuple:

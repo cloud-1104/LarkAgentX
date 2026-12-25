@@ -4,7 +4,7 @@ from sqlalchemy import and_, create_engine, desc, exists, func, or_
 from sqlalchemy.orm import aliased, sessionmaker
 from .. import accounts
 from ..config import load_config
-from .models import AgentSent, AgentSession, Base, Chat, Message, PendingMessage, Task
+from .models import AgentSent, AgentSession, Base, Chat, ChatPrompt, Message, PendingMessage, Task
 
 
 def _json_default(o):
@@ -411,6 +411,43 @@ class Storage:
             row = (s.query(Message.content).filter(Message.chat_id == str(chat_id), Message.direction == 'out')
                    .order_by(desc(Message.create_time), desc(Message.id)).first())
             return (row[0] or '').strip() if row else ''
+        finally:
+            s.close()
+
+    # ---- 会话专属规则 / 提示词 ----
+    def chat_prompt_get(self, chat_id: str) -> str:
+        s = self.Session()
+        try:
+            row = s.get(ChatPrompt, str(chat_id))
+            return (row.prompt or '') if row else ''
+        finally:
+            s.close()
+
+    def chat_prompt_set(self, chat_id: str, prompt: str) -> str:
+        chat_id = str(chat_id)
+        text = (prompt or '').strip()
+        s = self.Session()
+        try:
+            row = s.get(ChatPrompt, chat_id)
+            if not text:
+                if row:
+                    s.delete(row)
+                    s.commit()
+                return ''
+            if row:
+                row.prompt = text
+                row.updated_at = datetime.now()
+            else:
+                s.add(ChatPrompt(chat_id=chat_id, prompt=text))
+            s.commit()
+            return text
+        finally:
+            s.close()
+
+    def chat_prompts_map(self) -> dict:
+        s = self.Session()
+        try:
+            return {r.chat_id: r.prompt for r in s.query(ChatPrompt).all() if (r.prompt or '').strip()}
         finally:
             s.close()
 

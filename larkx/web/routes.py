@@ -7,7 +7,7 @@ from fastapi.responses import Response
 
 from ..auth import AuthExpired
 from .manager import Manager, NotFound
-from .schemas import AccountCreate, AddAccount, ChatAgentIn, CookieLogin, HistoryIn, LoginStart, MemoryIn, ResetIn, SendIn, SettingsIn
+from .schemas import AccountCreate, AddAccount, ChatAgentIn, ChatPromptIn, CookieLogin, HistoryIn, LoginStart, MemoryIn, ResetIn, SendIn, SettingsIn
 
 _CURSOR = re.compile(r'^(\d+)_(\d+)$')
 _IDENT = r'^[A-Za-z0-9_-]{1,64}$'
@@ -29,6 +29,10 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     async def runtimes():
         # 起子进程查版本会阻塞,放线程里跑,别卡住事件循环
         return await asyncio.to_thread(mgr.runtimes)
+
+    @r.get('/models')
+    async def models(backend: str = Query(..., pattern=r'^[a-z0-9_-]{1,32}$'), refresh: bool = False):
+        return await asyncio.to_thread(mgr.models, backend, refresh)
 
     @r.get('/accounts')
     async def list_accounts():
@@ -131,6 +135,14 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     @r.put('/accounts/{account_id}/chats/{chat_id}/agent')
     async def chat_agent(account_id: str, chat_id: str, body: ChatAgentIn):
         return mgr.set_chat_agent(account_id, chat_id, body.enabled)
+
+    @r.get('/accounts/{account_id}/chats/{chat_id}/prompt')
+    async def get_chat_prompt(account_id: str, chat_id: str):
+        return mgr.chat_prompt(account_id, chat_id)
+
+    @r.put('/accounts/{account_id}/chats/{chat_id}/prompt')
+    async def put_chat_prompt(account_id: str, chat_id: str, body: ChatPromptIn):
+        return mgr.set_chat_prompt(account_id, chat_id, body.prompt)
 
     @r.post('/accounts/{account_id}/chats/{chat_id}/reset')
     async def chat_reset(account_id: str, chat_id: str, body: ResetIn = None):

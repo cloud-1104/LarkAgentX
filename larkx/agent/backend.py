@@ -17,8 +17,12 @@ SESSIONS_PATH = DATA_DIR / 'agent_sessions.json'
 BACKENDS = {
     'claude': {'label': 'Claude Code', 'binary': 'claude'},
     'codex': {'label': 'Codex', 'binary': 'codex'},
+    'agy': {'label': 'Antigravity', 'binary': 'agy'},
     'none': {'label': '不接入 agent(仅入库)', 'binary': ''},
 }
+
+# Windows 无窗口模式(pythonw / 后台服务)下起子进程时不要弹出黑框
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
 
 def _agent_path() -> str:
@@ -42,7 +46,7 @@ def _kill_tree(proc):
         return
     try:
         if os.name == 'nt':
-            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True, timeout=10)
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], capture_output=True, timeout=10, creationflags=NO_WINDOW)
         else:
             os.killpg(proc.pid, signal.SIGKILL)
     except Exception:
@@ -56,7 +60,7 @@ def _kill_tree(proc):
 class AgentBackend:
     name = 'base'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
         raise NotImplementedError
 
     def reset_session(self, session_key: str):
@@ -126,14 +130,17 @@ class CliBackend(AgentBackend):
     def model_args(self) -> list:
         return []
 
-    def build_args(self, sess: dict) -> list:
+    def format_input(self, prompt: str) -> bytes:
+        return prompt.encode('utf-8')
+
+    def build_args(self, sess: dict, images: list=None) -> list:
         raise NotImplementedError
 
     def parse(self, stdout: str, sess: dict) -> tuple:
         """返回 (给日志用的文本, 需要持久化的 agent session id;拿不到则为空)"""
         raise NotImplementedError
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
         skey = self._key(session_key)
         sess = self._session(skey, chat_id, anchor)
         exe = shutil.which(self.binary)
@@ -144,7 +151,8 @@ class CliBackend(AgentBackend):
         if workdir and not os.path.isdir(workdir):
             self.log.error(f'agent 工作目录不存在: {workdir}')
             return ''
-        args = [exe] + self.build_args(sess)
+        image_paths = [p for p in (images or []) if p and os.path.isfile(p)]
+        args = [exe] + self.build_args(sess, images=image_paths)
         preview = prompt.replace('\n', ' ')[:300]
         self.log.info(f'调 agent [{session_key}]: {" ".join(args)} << {preview}' + ('…' if len(prompt) > 300 else ''))
         # 告诉 agent 里调用的 lark 命令:这是 agent 发的(加署名、标记),在哪个会话里(定时任务记到这个会话)
@@ -158,6 +166,7 @@ class CliBackend(AgentBackend):
                 stderr=subprocess.PIPE,
                 cwd=workdir,
                 env=env,
+                creationflags=NO_WINDOW,
                 start_new_session=True,     # 非 Windows: 自成一个进程组,结束时整组杀掉(Windows 上忽略)
             )
         except FileNotFoundError:
@@ -165,7 +174,7 @@ class CliBackend(AgentBackend):
             return ''
         timeout = int(self.cfg.get('agent_timeout') or 0) or None
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(prompt.encode('utf-8')), timeout)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(self.format_input(prompt)), timeout)
         except asyncio.TimeoutError:
             _kill_tree(proc)
             await proc.wait()
@@ -217,9 +226,16 @@ class ClaudeCodeBackend(CliBackend):
         model = self.cfg.get('agent_model')
         return ['--model', model] if model else []
 
-    def build_args(self, sess: dict) -> list:
+    def build_args(self, sess: dict, images: list=None) -> list:
         base = self.cmd_template.split()[1:] if self.cmd_template else CLAUDE_FLAGS
-        return base + self.model_args() + (['--resume', sess['id']] if sess['started'] else ['--session-id', sess['id']])
+        add_dirs = []
+        seen = set()
+        for p in (images or []):
+            d = os.path.dirname(os.path.abspath(p))
+            if d and d not in seen:
+                seen.add(d)
+                add_dirs += ['--add-dir', d]
+        return base + add_dirs + self.model_args() + (['--resume', sess['id']] if sess['started'] else ['--session-id', sess['id']])
 
     def parse(self, stdout: str, sess: dict) -> tuple:
         return stdout, sess['id']
@@ -243,10 +259,14 @@ class CodexBackend(CliBackend):
         model = self.cfg.get('agent_model')
         return ['-m', model] if model else []
 
-    def build_args(self, sess: dict) -> list:
+    def build_args(self, sess: dict, images: list=None) -> list:
+        # 放在 CODEX_FLAGS 之前,让后面的 --json 截断 -i 的变长参数解析,避免误吞 session_id 或 '-'
+        img_args = []
+        for p in (images or []):
+            img_args += ['-i', p]
         if sess['started'] and sess['id']:
-            return ['exec', 'resume'] + CODEX_FLAGS + self.model_args() + [sess['id'], '-']
-        return ['exec'] + CODEX_FLAGS + self.model_args() + ['-']
+            return ['exec', 'resume'] + img_args + CODEX_FLAGS + self.model_args() + [sess['id'], '-']
+        return ['exec'] + img_args + CODEX_FLAGS + self.model_args() + ['-']
 
     def parse(self, stdout: str, sess: dict) -> tuple:
         thread_id, text = '', ''
@@ -269,10 +289,152 @@ class CodexBackend(CliBackend):
         return text, thread_id
 
 
+AGY_FLAGS = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--dangerously-skip-permissions']
+
+
+class AgyBackend(CliBackend):
+    """agy --input-format stream-json --output-format stream-json:
+    会话 id 由 agy 自己分配(init/result 的 conversation_id),首轮跑完再记下来,续聊传 --conversation。"""
+    name = 'agy'
+    binary = 'agy'
+
+    def _new_session_id(self, session_key: str, stable: bool) -> str:
+        return ''
+
+    def _key(self, session_key: str) -> str:
+        return 'agy|' + session_key
+
+    def model_args(self) -> list:
+        model = self.cfg.get('agent_model')
+        return ['--model', model] if model else []
+
+    def format_input(self, prompt: str) -> bytes:
+        payload = {
+            'event': 'user',
+            'message': {'role': 'user', 'content': [{'type': 'text', 'text': prompt}]},
+        }
+        return (json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8')
+
+    def build_args(self, sess: dict, images: list=None) -> list:
+        add_dirs = []
+        seen = set()
+        for p in (images or []):
+            d = os.path.dirname(os.path.abspath(p))
+            if d and d not in seen:
+                seen.add(d)
+                add_dirs += ['--add-dir', d]
+        resume = ['--conversation', sess['id']] if (sess['started'] and sess['id']) else []
+        return AGY_FLAGS + add_dirs + self.model_args() + resume
+
+    def parse(self, stdout: str, sess: dict) -> tuple:
+        conv_id, text = '', ''
+        for line in stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            kind = ev.get('event')
+            if kind == 'init':
+                conv_id = ev.get('conversation_id') or conv_id
+            elif kind == 'result':
+                res = ev.get('result') or {}
+                conv_id = res.get('conversation_id') or conv_id
+                if res.get('status') == 'ERROR' and res.get('error'):
+                    self.log.warning(f'agy 本轮失败: {str(res["error"])[:300]}')
+                text = res.get('response') or text
+        return text, conv_id
+
+
+def _load_codex_models() -> tuple:
+    from pathlib import Path
+    codex_home = Path(os.environ.get('CODEX_HOME') or (Path.home() / '.codex'))
+    cache = codex_home / 'models_cache.json'
+    if cache.is_file():
+        data = json.loads(cache.read_text(encoding='utf-8'))
+        models = []
+        seen = set()
+        for m in (data.get('models') or []):
+            slug = str(m.get('slug') or '').strip()
+            if slug and slug not in seen:
+                seen.add(slug)
+                models.append({'id': slug, 'label': str(m.get('display_name') or slug)})
+        if models:
+            return models, 'cache'
+    cfg = codex_home / 'config.toml'
+    if cfg.is_file():
+        import re
+        text = cfg.read_text(encoding='utf-8', errors='replace')
+        m = re.search(r'(?m)^\s*model\s*=\s*"([^"]+)"', text)
+        if m:
+            return [{'id': m.group(1), 'label': m.group(1)}], 'config'
+    return [], 'none'
+
+
+def _load_claude_models() -> tuple:
+    from pathlib import Path
+    presets = [
+        {'id': 'sonnet', 'label': 'Sonnet (默认别名)'},
+        {'id': 'opus', 'label': 'Opus (别名)'},
+        {'id': 'haiku', 'label': 'Haiku (别名)'},
+    ]
+    settings_path = Path.home() / '.claude' / 'settings.json'
+    if settings_path.is_file():
+        try:
+            data = json.loads(settings_path.read_text(encoding='utf-8'))
+            cur = str(data.get('model') or '').strip()
+            if cur and all(p['id'] != cur for p in presets):
+                presets.insert(0, {'id': cur, 'label': f'{cur} (当前默认)'})
+        except Exception:
+            pass
+    return presets, 'preset'
+
+
+def _load_agy_models() -> tuple:
+    exe = shutil.which('agy')
+    if not exe:
+        return [], 'missing'
+    r = subprocess.run([exe, 'models'], capture_output=True, timeout=15, text=True, encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or '').strip()
+        raise RuntimeError(err[-300:] or f'agy models 退出码 {r.returncode}')
+    models, seen = [], set()
+    for line in (r.stdout or '').splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith('fetching '):
+            continue
+        if '\t' in line:
+            mid, label = line.split('\t', 1)
+            mid, label = mid.strip(), label.strip() or mid.strip()
+        else:
+            parts = line.split(None, 1)
+            mid = parts[0].strip()
+            label = parts[1].strip() if len(parts) > 1 else mid
+        if mid and mid not in seen:
+            seen.add(mid)
+            models.append({'id': mid, 'label': label})
+    return models, 'cli'
+
+
+def list_models(backend_name: str) -> dict:
+    """获取指定后端可用的模型列表。"""
+    name = (backend_name or '').strip()
+    if name == 'agy':
+        models, source = _load_agy_models()
+    elif name == 'codex':
+        models, source = _load_codex_models()
+    elif name == 'claude':
+        models, source = _load_claude_models()
+    else:
+        models, source = [], 'none'
+    return {'backend': name, 'source': source, 'models': models}
+
+
 class NullBackend(AgentBackend):
     name = 'none'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
         return ''
 
 
@@ -284,4 +446,6 @@ def get_backend(name: str=None, storage=None, cfg: dict=None, account_id: str=No
         return ClaudeCodeBackend(storage=storage, cfg=cfg, account_id=account_id)
     if name == 'codex':
         return CodexBackend(storage=storage, cfg=cfg, account_id=account_id)
+    if name == 'agy':
+        return AgyBackend(storage=storage, cfg=cfg, account_id=account_id)
     return NullBackend()

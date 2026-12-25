@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from datetime import datetime
 from xml.sax.saxutils import escape, quoteattr
@@ -39,6 +40,23 @@ def build_xml_message(m: dict) -> str:
         lines.append('  <at_me>true</at_me>')
     lines.append(f'  <time>{escape(_ts(m))}</time>')
     lines.append(f'  <content>{escape(str(m.get("content") or ""))}</content>')
+    imgs = m.get('_images') or []
+    if imgs:
+        lines.append('  <images>')
+        for img in imgs:
+            attrs = []
+            if img.get('path'):
+                attrs.append(f'path={quoteattr(str(img["path"]))}')
+            if img.get('key'):
+                attrs.append(f'key={quoteattr(str(img["key"]))}')
+            if img.get('width') and img.get('height'):
+                attrs.append(f'size={quoteattr(f"{img["width"]}x{img["height"]}")}')
+            if img.get('alt'):
+                attrs.append(f'alt={quoteattr(str(img["alt"]))}')
+            if img.get('error'):
+                attrs.append(f'error={quoteattr(str(img["error"]))}')
+            lines.append(f'    <image {" ".join(attrs)}/>')
+        lines.append('  </images>')
     lines.append('</message>')
     return '\n'.join(lines)
 
@@ -97,6 +115,7 @@ class AgentDispatcher:
         self.memory_seen = {}      # session_key -> 上次附上的记忆内容
         self.denied = None         # 名单外的人触发时的回调(由 Listener 设置)
         self.accepted = None       # 消息交给 agent 时的回调(点 👌)
+        self.prepare = None        # 入队前的异步预处理(如按需下载消息图片)
 
     def session_key_of(self, msg: dict) -> str:
         scope = self.cfg['context_scope']
@@ -163,6 +182,8 @@ class AgentDispatcher:
             return             # 别人发的 /stop、/clear 不当命令,也不交给 agent
         if self.accepted:
             self.accepted(msg)
+        if self.prepare:
+            await self.prepare(msg)
         await self._enqueue(msg, chat_name, sender_name)
 
     async def _run_command(self, cmd, remainder, msg, chat_name, sender_name):
@@ -185,6 +206,7 @@ class AgentDispatcher:
 
     async def _enqueue(self, msg: dict, chat_name: str='', sender_name: str='', key: str=None):
         msg = dict(msg)
+        msg.pop('_raw_images', None)
         msg['_chat_name'] = chat_name or msg.get('_chat_name', '')
         msg['_sender_name'] = sender_name or msg.get('_sender_name', '')
         key = key or self.session_key_of(msg)
@@ -308,6 +330,24 @@ class AgentDispatcher:
         self.memory_seen[session_key] = block
         return block + '\n\n'
 
+    def _chat_prompt_block(self, chat_id: str) -> str:
+        """读取当前会话的专属规则/提示词,每轮附上以防长对话遗忘且修改后立即生效。"""
+        if not (self.storage and chat_id):
+            return ''
+        try:
+            text = (self.storage.chat_prompt_get(chat_id) or '').strip()
+        except Exception as e:
+            self.log.debug(f'读取会话专属规则失败 [{chat_id}]: {e}')
+            return ''
+        if not text:
+            return ''
+        return (
+            '\n<chat_rules>\n'
+            '以下是当前会话的专属规则与默认上下文,处理本会话消息时请优先遵守(已明确的信息直接采用,不要再反复向用户追问):\n'
+            f'{text}\n'
+            '</chat_rules>'
+        )
+
     def build_prompt(self, session_key: str, msg: dict) -> str:
         acct = self._account_flag()
         if msg.get('_review') is not None:
@@ -320,14 +360,22 @@ class AgentDispatcher:
         else:
             body = build_xml_message(msg)
             lead = self.cfg.get('system_prompt') or INSTRUCTIONS
+        chat_rules = self._chat_prompt_block(chat_id)
         reply_cmd = f'lark send {chat_id} "<回复内容>"' + self.reply_flags(msg) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
-        return self._memory_prefix(session_key) + body + '\n\n' + lead + '\n' + rules
+        imgs = msg.get('_images') or []
+        if imgs:
+            if any(i.get('path') for i in imgs):
+                rules += '\n消息附带的 <images> 本地图片已下载: Codex 会直接作为图像附件传入,如看不到或使用 Claude Code / Antigravity 请直接读取对应 path 的图片文件后再回答。'
+            if any(i.get('error') for i in imgs):
+                rules += '\n部分图片下载失败(见 <image error="..."/>),请如实说明,不要猜测图片内容。'
+        return self._memory_prefix(session_key) + body + '\n\n' + lead + chat_rules + '\n' + rules
 
     async def handle_message(self, session_key: str, msg: dict):
         prompt = self.build_prompt(session_key, msg)
+        images = [img['path'] for img in (msg.get('_images') or []) if img.get('path') and os.path.isfile(img['path'])]
         try:
-            out = await self.backend.run(session_key, prompt, chat_id=str(msg.get('chat_id') or ''), anchor=(msg.get('anchor') or ''))
+            out = await self.backend.run(session_key, prompt, chat_id=str(msg.get('chat_id') or ''), anchor=(msg.get('anchor') or ''), images=images)
         finally:
             # 第一轮没跑成功时会话还没建立(下次会换一个新会话),记忆下次要重新附上
             if not self.backend.session_started(session_key):

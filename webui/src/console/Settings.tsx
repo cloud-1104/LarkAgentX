@@ -1,6 +1,6 @@
-import { ArrowRight, ChevronRight, Trash2, X } from 'lucide-react'
-import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react'
-import { type Account, type Person, type Runtime, type Settings, type Triggers, api, enc } from '../api'
+import { ArrowRight, ChevronDown, ChevronRight, RefreshCw, Trash2, X } from 'lucide-react'
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { type Account, type ModelOption, type ModelsResponse, type Person, type Runtime, type Settings, type Triggers, api, enc } from '../api'
 import { Link, navigate } from '../router'
 import { useConsole } from '../store'
 import { AccountAvatar, Avatar, Button, Card, Confirm, Field, Input, Seg, SwitchRow, TagInput, Textarea, attempt, cn, toast } from '../ui'
@@ -116,6 +116,129 @@ function PeopleInput({ accountId, value, onChange }: { accountId: string; value:
   )
 }
 
+function ModelPicker({ backend, installed, value, onChange }: { backend: string; installed: boolean; value: string; onChange: (v: string) => void }) {
+  const [models, setModels] = useState<ModelOption[]>([])
+  const [source, setSource] = useState('')
+  const [open, setOpen] = useState(false)
+  const [filtering, setFiltering] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const enabled = backend !== 'none' && installed
+
+  const load = async (refresh: boolean, showList: boolean) => {
+    if (!enabled) return
+    setLoading(true)
+    try {
+      const r = await api<ModelsResponse>('GET', `/models?backend=${enc(backend)}${refresh ? '&refresh=1' : ''}`)
+      setModels(r.models || [])
+      setSource(r.source || '')
+      if (showList) {
+        if ((r.models || []).length) {
+          setFiltering(false)
+          setOpen(true)
+        } else {
+          toast('未获取到可用模型列表，可直接手动输入')
+        }
+      }
+    } catch (e) {
+      if (showList) toast((e as Error).message, true)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    setModels([])
+    setSource('')
+    setOpen(false)
+    setFiltering(false)
+    if (enabled) void load(false, false)
+  }, [backend, installed])
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [open])
+
+  const q = value.trim().toLowerCase()
+  const unknownValue = Boolean(q && models.length > 0 && !models.some((m) => m.id.toLowerCase() === q))
+  const filtered = filtering && q && !models.some((m) => m.id.toLowerCase() === q)
+    ? models.filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
+    : models
+
+  return (
+    <div ref={wrapRef} className="relative">
+      <div className="flex gap-1.5">
+        <div className="relative min-w-0 flex-1">
+          <Input
+            value={value}
+            onChange={(e) => { setFiltering(true); onChange(e.target.value); if (models.length) setOpen(true) }}
+            onFocus={() => { if (models.length) { setFiltering(false); setOpen(true) } }}
+            onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false) }}
+            placeholder="留空用 CLI 默认"
+            className="pr-8 font-mono text-small"
+          />
+          {models.length > 0 && (
+            <button
+              type="button"
+              aria-label="展开模型列表"
+              onClick={() => { setFiltering(false); setOpen((v) => !v) }}
+              className="press absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 place-items-center rounded-sm text-fg-3 hover:bg-fill-3 hover:text-fg-1"
+            >
+              <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} />
+            </button>
+          )}
+        </div>
+        <Button
+          type="button"
+          size="md"
+          variant="ghost"
+          disabled={!enabled || loading}
+          onClick={() => void load(true, true)}
+          title="获取可用模型列表"
+          className="shrink-0 ring-1 ring-line-1 ring-inset"
+        >
+          <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
+          获取
+        </Button>
+      </div>
+      {open && models.length > 0 && (
+        <div className="absolute right-0 left-0 z-20 mt-1 max-h-64 overflow-y-auto rounded-md bg-surface-3 p-1 shadow-raised ring-1 ring-line-1">
+          <button
+            type="button"
+            onClick={() => { onChange(''); setFiltering(false); setOpen(false) }}
+            className={cn('press flex w-full items-center justify-between rounded-sm px-2.5 py-1.5 text-left text-small hover:bg-fill-2', !value && 'bg-accent-soft text-accent')}
+          >
+            <span>留空（使用 CLI 默认）</span>
+            {source && <span className="text-caption text-fg-3">{source === 'cli' ? 'CLI 实时' : source === 'cache' ? '本地缓存' : '常用别名'}</span>}
+          </button>
+          {unknownValue && !filtering && (
+            <div className="px-2.5 py-1 text-caption text-warning">当前值「{value}」不在该后端列表中，可从下方重新选择</div>
+          )}
+          {filtered.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => { onChange(m.id); setFiltering(false); setOpen(false) }}
+              className={cn('press flex w-full flex-col rounded-sm px-2.5 py-1.5 text-left hover:bg-fill-2', value === m.id && 'bg-accent-soft')}
+            >
+              <span className="truncate text-small font-medium text-fg-1">{m.label}</span>
+              {m.label !== m.id && <span className="truncate font-mono text-caption text-fg-3">{m.id}</span>}
+            </button>
+          ))}
+          {filtered.length === 0 && (
+            <div className="px-2.5 py-2 text-caption text-fg-3">无匹配项，可直接保存当前输入</div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Section({ id, title, note, children }: { id: string; title: string; note?: string; children: ReactNode }) {
   return (
     <section id={`s-${id}`} className="scroll-mt-6">
@@ -216,7 +339,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
 
           <Section id="agent" title="Agent" note="选择处理消息的 Agent。保存后立即生效，无需重启。">
             <Card className="flex flex-col gap-5 p-5">
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 {(meta?.backends ?? []).map((b) => {
                   const rt = runtimes.find((r) => r.id === b.id)
                   return (
@@ -237,7 +360,14 @@ export function SettingsPage({ account: a }: { account: Account }) {
                 })}
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="模型（可选）"><Input value={s.agent_model} onChange={(e) => set('agent_model', e.target.value)} placeholder="留空用 CLI 默认" /></Field>
+                <Field label="模型（可选）" hint="点击「获取」拉取当前后端可用模型，也可手动输入。">
+                  <ModelPicker
+                    backend={s.agent_backend}
+                    installed={Boolean(meta?.backends.find((b) => b.id === s.agent_backend)?.installed)}
+                    value={s.agent_model}
+                    onChange={(v) => set('agent_model', v)}
+                  />
+                </Field>
                 <Field label="单次超时（可选）" hint="超过这个时间还没处理完，就结束这次处理。留空表示不限。">
                   <div className="relative">
                     <Input type="number" min={0} max={86400} value={s.agent_timeout || ''} onChange={(e) => set('agent_timeout', parseInt(e.target.value, 10) || 0)} placeholder="不限" className="pr-8" />
@@ -261,7 +391,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
                 <p className="mt-1.5 text-caption text-fg-3">决定哪些消息共用同一个 Agent 上下文。</p>
               </div>
               <p className="rounded-sm bg-warning-soft px-3 py-2 text-caption text-warning">
-                Claude Code 和 Codex 都以免确认模式运行，可在本机执行任意命令，请只对信任的会话开启。
+                Claude Code、Codex 和 Antigravity 都以免确认模式运行，可在本机执行任意命令，请只对信任的会话开启。
               </p>
             </Card>
           </Section>
