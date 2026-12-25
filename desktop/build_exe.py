@@ -1,8 +1,10 @@
-"""构建轻量化单文件 Windows 可执行程序 dist/LarkAgentX.exe。
+"""构建轻量化单文件 Windows 可执行程序 dist/LarkAgentX-v<version>.exe。
 
 用法(在项目根目录):
     .venv\\Scripts\\python.exe desktop\\build_exe.py
+    .venv\\Scripts\\python.exe desktop\\build_exe.py --version 1.1.3
 """
+import argparse
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = ROOT / 'desktop'
 SRC_ICON = ROOT / 'static' / 'resource' / 'mascot' / 'laptop.webp'
 OUT_ICON = DESKTOP / 'LarkAgentX.ico'
+DEFAULT_VERSION = '1.1.2'
 
 EXCLUDES = [
     'tkinter',
@@ -75,7 +78,11 @@ def make_icon():
     print(f'生成图标: {OUT_ICON} (源: {SRC_ICON.name})')
 
 
-def build():
+def build(version: str = DEFAULT_VERSION):
+    ver = version.strip().lstrip('vV')
+    if not ver:
+        raise SystemExit('版本号不能为空')
+    name = f'LarkAgentX-v{ver}'
     make_icon()
     sep = ';'
     cmd = [
@@ -84,7 +91,7 @@ def build():
         '--clean',
         '--onefile',
         '--windowed',
-        '--name', 'LarkAgentX',
+        '--name', name,
         '--icon', str(OUT_ICON),
         '--distpath', str(ROOT / 'dist'),
         '--workpath', str(ROOT / 'build' / 'pyinstaller'),
@@ -104,10 +111,12 @@ def build():
     r = subprocess.run(cmd, cwd=str(ROOT))
     if r.returncode != 0:
         raise SystemExit(r.returncode)
-    exe = ROOT / 'dist' / 'LarkAgentX.exe'
+    exe = ROOT / 'dist' / f'{name}.exe'
     size_mb = exe.stat().st_size / (1024 * 1024)
     print(f'打包完成: {exe} ({size_mb:.1f} MB)')
 
 
 if __name__ == '__main__':
-    build()
+    parser = argparse.ArgumentParser(description='构建带版本号的 LarkAgentX 单文件 exe')
+    parser.add_argument('--version', default=DEFAULT_VERSION, help=f'打包版本号(默认 {DEFAULT_VERSION})')
+    build(parser.parse_args().version)
