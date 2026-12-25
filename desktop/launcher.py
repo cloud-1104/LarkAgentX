@@ -142,8 +142,33 @@ def _maybe_ask_autostart():
 
 
 # ---------- 环境准备 ----------
+def _add_bin_to_user_path(bin_dir: Path):
+    """把 ~/.larkx/bin 加入 Windows 用户 PATH(无需管理员,幂等),让外部 Gemini/GPT/Claude 对话也能直接调用 lark。"""
+    if os.name != 'nt':
+        return
+    import winreg
+    target = str(bin_dir)
+    target_norm = os.path.normcase(os.path.abspath(target))
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment', 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            try:
+                cur_val, reg_type = winreg.QueryValueEx(key, 'Path')
+            except FileNotFoundError:
+                cur_val, reg_type = '', winreg.REG_EXPAND_SZ
+            parts = [p for p in str(cur_val).split(os.pathsep) if p]
+            if any(os.path.normcase(os.path.abspath(os.path.expandvars(p))) == target_norm for p in parts):
+                return
+            parts.append(target)
+            new_type = reg_type if reg_type in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) else winreg.REG_EXPAND_SZ
+            winreg.SetValueEx(key, 'Path', 0, new_type, os.pathsep.join(parts))
+        # 通知系统环境变量已更新(新开终端/IDE 生效)
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, 'Environment', 0x0002, 2000, None)
+    except OSError:
+        pass
+
+
 def _install_lark_shim():
-    """在 ~/.larkx/bin/lark.cmd 写入指向当前 exe 的包装脚本,供 Agent CLI 直接调用 `lark send` 等命令。"""
+    """在 ~/.larkx/bin/lark.cmd 写入指向当前 exe 的包装脚本,并加入用户 PATH。"""
     if not getattr(sys, 'frozen', False) or os.name != 'nt':
         return
     bin_dir = _data_dir() / 'bin'
@@ -155,6 +180,7 @@ def _install_lark_shim():
             shim.write_text(content, encoding='utf-8')
     except OSError:
         pass
+    _add_bin_to_user_path(bin_dir)
 
 
 def _ensure_paths():
