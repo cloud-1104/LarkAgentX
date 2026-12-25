@@ -82,6 +82,39 @@ function AccountMenu({ currentId, tab, onAdd }: { currentId: string; tab: TabId;
   )
 }
 
+function renderInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+  return parts.map((p, i) => {
+    if (p.startsWith('**') && p.endsWith('**')) return <strong key={i} className="font-semibold text-fg-1">{p.slice(2, -2)}</strong>
+    if (p.startsWith('`') && p.endsWith('`')) return <code key={i} className="rounded bg-fill-3 px-1 py-0.5 font-mono text-[0.9em] text-fg-1">{p.slice(1, -1)}</code>
+    return <span key={i}>{p}</span>
+  })
+}
+
+function ReleaseNotes({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/)
+  return (
+    <div className="flex flex-col gap-1.5 text-small leading-relaxed text-fg-2">
+      {lines.map((raw, i) => {
+        const line = raw.trim()
+        if (!line) return <div key={i} className="h-1" />
+        if (line.startsWith('### ')) return <h4 key={i} className="mt-2 text-small font-semibold text-fg-1">{renderInline(line.slice(4))}</h4>
+        if (line.startsWith('## ')) return <h3 key={i} className="mt-2.5 text-body font-semibold text-fg-1">{renderInline(line.slice(3))}</h3>
+        if (line.startsWith('# ')) return <h2 key={i} className="text-body font-semibold text-fg-1">{renderInline(line.slice(2))}</h2>
+        if (line.startsWith('- ') || line.startsWith('* ')) {
+          return (
+            <div key={i} className="flex gap-2 pl-1">
+              <span className="mt-2 size-1 shrink-0 rounded-full bg-fg-3" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{renderInline(line.slice(2))}</span>
+            </div>
+          )
+        }
+        return <p key={i}>{renderInline(line)}</p>
+      })}
+    </div>
+  )
+}
+
 function Shell({ path }: { path: string }) {
   const { accounts, meta, loaded, error, refresh } = useConsole()
   const route = parse(path)
@@ -194,26 +227,26 @@ function Shell({ path }: { path: string }) {
       <Dialog open={adding} onClose={() => setAdding(false)} title="添加账号">
         {adding && <LoginPanel onDone={finishAdd} />}
       </Dialog>
-      <Dialog open={updateOpen} onClose={() => setUpdateOpen(false)} title="版本与更新" width="max-w-md">
-        <div className="flex flex-col gap-3 text-small">
-          <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3 py-2">
-            <span className="text-fg-3">当前版本</span>
-            <span className="font-mono font-medium">v{updateInfo?.current || meta?.app_version || meta?.version}</span>
-          </div>
-          {updateInfo?.latest && (
-            <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3 py-2">
+      <Dialog open={updateOpen} onClose={() => setUpdateOpen(false)} title="版本与更新" width="max-w-2xl">
+        <div className="flex flex-col gap-3.5 text-small">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3.5 py-2.5">
+              <span className="text-fg-3">当前版本</span>
+              <span className="font-mono font-medium">v{updateInfo?.current || meta?.app_version || meta?.version}</span>
+            </div>
+            <div className="flex items-center justify-between rounded-sm bg-fill-2 px-3.5 py-2.5">
               <span className="text-fg-3">最新版本</span>
-              <span className={cn('font-mono font-medium', updateInfo.has_update ? 'text-accent' : 'text-fg-1')}>
-                v{updateInfo.latest}{updateInfo.has_update ? '（有新版本）' : '（已是最新）'}
+              <span className={cn('font-mono font-medium', updateInfo?.has_update ? 'text-accent' : 'text-fg-1')}>
+                {updateInfo?.latest ? `v${updateInfo.latest}${updateInfo.has_update ? '（有新版本）' : '（已是最新）'}` : '—'}
               </span>
             </div>
-          )}
+          </div>
           {updateInfo?.error && (
-            <p className="rounded-sm bg-warning-soft px-3 py-2 text-caption text-warning">{updateInfo.error}</p>
+            <p className="rounded-sm bg-warning-soft px-3.5 py-2.5 text-caption text-warning">{updateInfo.error}</p>
           )}
           {updateInfo?.notes && (
-            <div className="max-h-40 overflow-y-auto rounded-sm bg-fill-2 px-3 py-2 text-caption text-fg-2 whitespace-pre-wrap">
-              {updateInfo.notes}
+            <div className="max-h-[55vh] min-h-56 overflow-y-auto rounded-md bg-fill-2 px-5 py-4">
+              <ReleaseNotes text={updateInfo.notes} />
             </div>
           )}
           <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
