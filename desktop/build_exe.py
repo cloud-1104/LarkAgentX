@@ -5,6 +5,7 @@
     .venv\\Scripts\\python.exe desktop\\build_exe.py --version 1.1.3
 """
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -87,11 +88,23 @@ def make_icon():
     print(f'生成图标: {OUT_ICON} (源: {SRC_ICON.name})')
 
 
+def build_lark_shim() -> Path:
+    """用 Windows 自带的 .NET Framework 编译控制台入口。"""
+    compiler = Path(os.environ['WINDIR']) / 'Microsoft.NET' / 'Framework' / 'v4.0.30319' / 'csc.exe'
+    shim = ROOT / 'build' / 'lark.exe'
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(compiler), '/nologo', '/codepage:65001', '/optimize+', f'/out:{shim}',
+                    str(DESKTOP / 'LarkShim.cs')], check=True)
+    return shim
+
+
 def build(version: str = DEFAULT_VERSION):
+    """将桌面程序和控制台入口打包成单文件。"""
     ver = version.strip().lstrip('vV')
     if not ver:
         raise SystemExit('版本号不能为空')
     name = f'LarkAgentX-v{ver}'
+    shim = build_lark_shim()
     make_icon()
     sep = ';'
     cmd = [
@@ -108,6 +121,7 @@ def build(version: str = DEFAULT_VERSION):
         '--add-data', f'{ROOT / "larkx" / "proto" / "cmd_map.json"}{sep}larkx/proto',
         '--add-data', f'{ROOT / "larkx" / "web" / "static"}{sep}larkx/web/static',
         '--add-data', f'{OUT_ICON}{sep}.',
+        '--add-data', f'{shim}{sep}.',
         '--paths', str(ROOT),
     ]
     for mod in HIDDEN_IMPORTS:

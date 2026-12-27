@@ -5,11 +5,12 @@
   后台静默启动 Web 控制台(无黑框) -> 自动打开浏览器登录页面 -> 右下角托盘常驻。
 - --autostart 启动: 跳过弹窗和自动开浏览器,静默在后台运行。
 - 其他命令行参数(send/memory/task/download 等): 直接透传给 larkx.cli.main(),
-  并自动在 ~/.larkx/bin/lark.cmd 生成包装脚本,确保本机无需安装 Python 也能让 Agent 正常调用 `lark send`。
+  并自动在 ~/.larkx/bin 安装 lark.exe,确保本机无需安装 Python 也能让 Agent 正常调用 `lark send`。
 """
 import ctypes
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -27,6 +28,7 @@ REG_RUN_PATH = r'Software\Microsoft\Windows\CurrentVersion\Run'
 REG_RUN_NAME = 'LarkAgentX'
 MAX_LOG_BYTES = 10 * 1024 * 1024
 APP_FLAGS = {'--autostart', '--background', '--no-browser'}
+LEGACY_LARK_CMD = re.compile(rb'@echo off\r*\n"[^"\r\n]*[\\/]LarkAgentX[^"\\/\r\n]*\.exe" %\*\r*\n', re.I)
 
 
 def _data_dir() -> Path:
@@ -167,19 +169,32 @@ def _add_bin_to_user_path(bin_dir: Path):
         pass
 
 
+def _write_shim_file(path: Path, content: bytes):
+    """仅在内容变化时原子更新命令入口或目标路径。"""
+    if path.is_file() and path.read_bytes() == content:
+        return
+    pending = path.with_suffix(f'.{os.getpid()}.tmp')
+    try:
+        pending.write_bytes(content)
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def _install_lark_shim():
-    """在 ~/.larkx/bin/lark.cmd 写入指向当前 exe 的包装脚本,并加入用户 PATH。"""
+    """安装直接传递多行参数的控制台入口,并移除本程序生成的批处理脚本。"""
     if not getattr(sys, 'frozen', False) or os.name != 'nt':
         return
     bin_dir = _data_dir() / 'bin'
     bin_dir.mkdir(parents=True, exist_ok=True)
-    shim = bin_dir / 'lark.cmd'
-    content = f'@echo off\r\n"{_exe_path()}" %*\r\n'
-    try:
-        if not shim.is_file() or shim.read_text(encoding='utf-8', errors='ignore') != content:
-            shim.write_text(content, encoding='utf-8')
-    except OSError:
-        pass
+    shim, target = bin_dir / 'lark.exe', bin_dir / 'lark.path'
+    if shim.exists() and not target.is_file():
+        raise FileExistsError(f'命令入口已被其他程序占用: {shim}')
+    _write_shim_file(target, _exe_path().encode('utf-8'))
+    _write_shim_file(shim, _resource_path(shim.name).read_bytes())
+    batch = bin_dir / 'lark.cmd'
+    if batch.is_file() and LEGACY_LARK_CMD.fullmatch(batch.read_bytes()):
+        batch.unlink()
     _add_bin_to_user_path(bin_dir)
 
 
