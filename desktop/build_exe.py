@@ -20,7 +20,7 @@ OUT_ICON = DESKTOP / 'LarkAgentX.ico'
 def _read_default_version() -> str:
     init_py = ROOT / 'larkx' / '__init__.py'
     m = re.search(r'__app_version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(encoding='utf-8'))
-    return m.group(1) if m else '1.1.2'
+    return m.group(1) if m else '1.1.3'
 
 
 DEFAULT_VERSION = _read_default_version()
