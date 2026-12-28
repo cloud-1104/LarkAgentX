@@ -377,7 +377,23 @@ export interface Settings {
   weekly_report_at: string
   report_send_self: boolean
   report_git_repos: string[]
+  file_auto_download: boolean
+  file_max_mb: number
+  media_retention_days: number
   triggers: Triggers
+}
+
+export interface MediaUsage {
+  files: number
+  bytes: number
+}
+
+export interface MediaCleanupResult {
+  removed_files: number
+  removed_dirs: number
+  freed_bytes: number
+  remaining_files: number
+  remaining_bytes: number
 }
 
 export interface Person {

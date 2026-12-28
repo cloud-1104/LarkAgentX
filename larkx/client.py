@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import time
 from urllib.parse import urlencode
@@ -27,6 +28,7 @@ class LarkClient:
         self._thread_chats = {}
         self._self_chats = {}
         self._bots = {}
+        self._user_profiles = {}
         self._bad_frames = 0
         self._bad_frame_warned = 0.0
 
@@ -335,6 +337,201 @@ class LarkClient:
             return builders.decode_user_info_response(self._gateway_post(pkt), self.auth.region.locale)
         except Exception:
             return None
+
+    _PROFILE_TTL_OK = 12 * 3600
+    _PROFILE_TTL_ERR = 600
+    _PROFILE_TITLE_KEYS = ('B-JOBTITLE', 'B-POSITION', 'B-TITLE', 'C-JOBTITLE')
+    _PROFILE_TITLE_LABELS = ('职位', '岗位', '头衔', '职务')
+
+    @staticmethod
+    def _extract_i18n_text(val) -> str:
+        """从纯文本、I18nVal 字典或 JSON 字符串中提取干净的展示文本(优先中文)。"""
+        if val is None:
+            return ''
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return ''
+            if (s.startswith('{') and s.endswith('}')) or (s.startswith('"') and s.endswith('"')):
+                try:
+                    parsed = json.loads(s)
+                except Exception:
+                    return s
+                if isinstance(parsed, str):
+                    return parsed.strip()
+                if isinstance(parsed, dict):
+                    return LarkClient._extract_i18n_text(parsed)
+                return ''
+            return s
+        if isinstance(val, dict):
+            for k in ('text', 'i18n_val', 'i18nVal', 'name', 'value'):
+                if val.get(k):
+                    extracted = LarkClient._extract_i18n_text(val[k])
+                    if extracted:
+                        return extracted
+            i18n = val.get('i18n_vals') or val.get('i18nVals')
+            if isinstance(i18n, dict):
+                for loc in ('zh_cn', 'zh_CN', 'zh-CN', 'zh'):
+                    v = str(i18n.get(loc) or '').strip()
+                    if v:
+                        return v
+            for k in ('default_val', 'defaultVal'):
+                v = str(val.get(k) or '').strip()
+                if v:
+                    return v
+            if isinstance(i18n, dict):
+                for v in i18n.values():
+                    s = str(v or '').strip()
+                    if s:
+                        return s
+            for loc in ('zh_cn', 'zh_CN', 'zh-CN', 'en_us', 'en_US'):
+                v = str(val.get(loc) or '').strip()
+                if v:
+                    return v
+        return ''
+
+    @staticmethod
+    def _extract_field_labels(field: dict) -> set:
+        labels = set()
+        for lk in ('i18nNames', 'i18n_names', 'name', 'label'):
+            lv = field.get(lk)
+            if isinstance(lv, str) and lv.strip():
+                labels.add(lv.strip())
+            elif isinstance(lv, dict):
+                t = LarkClient._extract_i18n_text(lv)
+                if t:
+                    labels.add(t)
+                for k2 in ('defaultVal', 'default_val'):
+                    v2 = str(lv.get(k2) or '').strip()
+                    if v2:
+                        labels.add(v2)
+                sub = lv.get('i18nVals') or lv.get('i18n_vals')
+                if isinstance(sub, dict):
+                    for v2 in sub.values():
+                        s2 = str(v2 or '').strip()
+                        if s2:
+                            labels.add(s2)
+        return labels
+
+    @staticmethod
+    def _extract_v2_department(str_val: str) -> str:
+        s = str(str_val or '').strip()
+        if not s:
+            return ''
+        if not s.startswith('{'):
+            return s
+        try:
+            data = json.loads(s)
+        except Exception:
+            return ''
+        if not isinstance(data, dict):
+            return ''
+        paths = data.get('department_paths') or data.get('departmentPaths') or []
+        if isinstance(paths, list):
+            for path_item in paths:
+                if not isinstance(path_item, dict):
+                    continue
+                nodes = path_item.get('department_nodes') or path_item.get('departmentNodes') or []
+                names = []
+                for node in nodes:
+                    if isinstance(node, str):
+                        n = node.strip()
+                    elif isinstance(node, dict):
+                        raw_name = (
+                            node.get('department_name')
+                            or node.get('departmentName')
+                            or node.get('name')
+                        )
+                        n = LarkClient._extract_i18n_text(raw_name)
+                    else:
+                        n = ''
+                    if n:
+                        names.append(n)
+                if names:
+                    return '/'.join(names)
+        return LarkClient._extract_i18n_text(data)
+
+    def get_user_profile(self, user_id: str) -> dict:
+        """查询用户部门与岗位头衔(带 TTL 缓存与失败退避,绝不抛异常)。"""
+        uid = str(user_id or '').strip()
+        if not uid or not uid.isdigit() or len(uid) < 5:
+            return {'dept': '', 'title': ''}
+        cache = getattr(self, '_user_profiles', None)
+        if cache is None:
+            cache = self._user_profiles = {}
+        now = time.time()
+        cached = cache.get(uid)
+        if cached and now < cached[0]:
+            return dict(cached[1])
+
+        dept, title = '', ''
+        ok = False
+        try:
+            r = self.api('users.PullUserProfileRequest', {'targetUserId': uid}) or {}
+            ok = True
+            dept = str(r.get('departmentName') or '').strip()
+            if not dept:
+                metas = (r.get('departments') or {}).get('deptMetas') or []
+                names = []
+                for meta in metas:
+                    raw = (meta.get('name') or meta.get('departmentName') or meta.get('department_name')) if isinstance(meta, dict) else meta
+                    n = self._extract_i18n_text(raw)
+                    if n:
+                        names.append(n)
+                if names:
+                    dept = '/'.join(names)
+            for tk in ('jobTitle', 'position', 'title', 'mainPost'):
+                if r.get(tk):
+                    extracted = self._extract_i18n_text(r.get(tk))
+                    if extracted:
+                        title = extracted
+                        break
+
+            if not title or not dept:
+                try:
+                    r2 = self.api('users.PullUserProfileV2Request', {'userId': uid, 'scene': 1}) or {}
+                    fields = (r2.get('profile') or {}).get('fields') or []
+                    for field in fields:
+                        if not isinstance(field, dict):
+                            continue
+                        key = str(field.get('key') or '').strip().upper()
+                        raw_val = field.get('strFieldVal')
+                        if raw_val is None:
+                            raw_val = field.get('str_field_val')
+                        if not raw_val:
+                            continue
+                        if not title:
+                            is_title = key in self._PROFILE_TITLE_KEYS
+                            if not is_title:
+                                labels = self._extract_field_labels(field)
+                                is_title = any(lb in self._PROFILE_TITLE_LABELS for lb in labels)
+                            if is_title:
+                                extracted = self._extract_i18n_text(raw_val)
+                                if extracted:
+                                    title = extracted
+                        if not dept and key == 'B-DEPARTMENT':
+                            extracted = self._extract_v2_department(raw_val)
+                            if extracted:
+                                dept = extracted
+                        if dept and title:
+                            break
+                    if not dept:
+                        chatter_dept = (r2.get('chatter') or {}).get('department')
+                        if chatter_dept:
+                            dept = self._extract_i18n_text(chatter_dept)
+                except Exception as e:
+                    if getattr(self, 'log', None):
+                        self.log.debug(f'查询用户 V2 资料失败 ({uid}): {e}')
+        except Exception as e:
+            if getattr(self, 'log', None):
+                self.log.debug(f'查询用户资料失败 ({uid}): {e}')
+
+        dept = ' '.join(dept.split())[:120]
+        title = ' '.join(title.split())[:120]
+        prof = {'dept': dept, 'title': title}
+        ttl = self._PROFILE_TTL_OK if (ok or dept or title) else self._PROFILE_TTL_ERR
+        cache[uid] = (now + ttl, prof)
+        return dict(prof)
 
     def mark_read(self, chat_id: str, max_position: int, message_ids=None) -> bool:
         data = {'chatId': str(chat_id), 'maxPosition': int(max_position)}

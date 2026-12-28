@@ -1,6 +1,6 @@
-import { ArrowRight, ChevronDown, ChevronRight, RefreshCw, Trash2, X } from 'lucide-react'
-import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from 'react'
-import { type Account, type ModelOption, type ModelsResponse, type Person, type Runtime, type Settings, type Triggers, api, enc } from '../api'
+import { ArrowRight, ChevronDown, ChevronRight, HardDrive, RefreshCw, Trash2, X } from 'lucide-react'
+import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { type Account, type MediaCleanupResult, type MediaUsage, type ModelOption, type ModelsResponse, type Person, type Runtime, type Settings, type Triggers, api, enc } from '../api'
 import { Link, navigate } from '../router'
 import { useConsole } from '../store'
 import { AccountAvatar, Avatar, Button, Card, Confirm, Field, Input, Seg, SwitchRow, TagInput, Textarea, attempt, cn, toast } from '../ui'
@@ -14,6 +14,7 @@ const SECTIONS = [
   { id: 'triggers', label: '触发规则' },
   { id: 'memory', label: '长期记忆' },
   { id: 'reports', label: '工作日报' },
+  { id: 'files', label: '文件与缓存' },
   { id: 'danger', label: '危险操作' },
 ]
 
@@ -38,7 +39,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
   {
     id: 'dev-lead',
     label: '研发负责人',
-    summary: '面向研发负责人/技术骨干：代码与异常排查、缺信息主动追问、待办沉淀与高危操作红线',
+    summary: '面向研发负责人/技术骨干：代码与异常排查、分对象大白话同步、缺信息主动追问与高危操作红线',
     prompt: [
       '你是本人的飞书第一人称工作分身，日常负责：<待补充：核心负责的系统/模块与团队职责>。',
       '常用本地工作目录：<待补充：本地代码仓库路径，如 D:/Projects/my-service>；需求与缺陷看板：<待补充：项目管理工具或链接>。',
@@ -46,6 +47,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
       '沟通风格：',
       '- 像真人同事一样简洁直接，先给结论再补关键依据；不用「您」「好的，我来为您…」等生硬措辞。',
       '- 简单问题一两句口语答复即可，不要动辄输出长标题和项目符号墙；文件路径与命令尽量用纯文本，避免转义错乱。',
+      '- 分对象说大白话：面对客服、运营、销售、行政等非技术同事（或业务/客户反馈类问题）时，避免堆砌代码路径、数据库表名、接口字段、HTTP 状态码、堆栈报错或容器/进程名等研发黑话，改用大白话讲清「什么原因 + 对客户/业务有什么影响 + 现在怎么操作或怎么回复客户」，必要时附可直接发给客户的简短解释话术；仅在和研发/测试同事排查技术问题或自聊时，才直接输出代码、日志与技术细节。',
       '',
       '工作流规则：',
       '1. 先查上下文、缺信息主动追问：收到空 @、孤立报错或单张截图时，先用 lark messages <chat_id> --limit 15 了解前因后果。若排查问题或评估需求仍缺关键信息（复现步骤、报错截图/日志、影响对象/环境、预期结果或范围），且 <chat_rules> 与近期记录里未说明，不要盲猜或卡住，应在一轮内简明、有针对性地主动追问补齐；已明确的信息直接沿用，绝不重复盘问。',
@@ -58,7 +60,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
   {
     id: 'pm',
     label: '产品经理',
-    summary: '面向产品经理：需求澄清与主动追问、方案同步、跨团队跟进与排期确认边界',
+    summary: '面向产品经理：需求澄清与主动追问、分对象大白话同步、跨团队跟进与排期确认边界',
     prompt: [
       '你是本人的飞书第一人称工作分身，日常负责：<待补充：负责的产品线、业务目标与核心里程碑>。',
       '常用文档与看板：<待补充：PRD 文档库/需求看板地址>；重点协作方：<待补充：研发/设计/运营对接范围>。',
@@ -66,6 +68,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
       '沟通风格：',
       '- 以平等自然的同事口吻沟通，直奔重点，先回应核心问题再补充背景；避免官腔、过度客套和冗长套话。',
       '- 日常讨论简明扼要，仅在同步复杂方案、多条需求或评审结论时使用清晰的要点列表。',
+      '- 分对象说大白话：面向客服、运营、销售等非技术同事同步方案或解释异常时，避免堆砌接口字段、表名、状态码、堆栈等研发黑话，用业务和客户视角讲清「什么原因 + 对客户/业务有什么影响 + 现在怎么操作或怎么回复」，必要时提供可直接对外回复的简短话术；与研发/测试对齐实现细节时再展开技术方案。',
       '',
       '工作流规则：',
       '1. 先查上下文、缺信息主动追问：收到空 @、零散截图或未指明背景的追问时，先执行 lark messages <chat_id> --limit 15 了解上下文。若 <chat_rules> 和历史记录仍缺少关键前提（业务场景、影响对象/角色、预期结果、需求范围或优先级），不要猜测或搁置，应在一轮内简明、有针对性地主动追问补齐，绝不重复询问已明确的信息。',
@@ -78,7 +81,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
   {
     id: 'qa',
     label: '测试工程师',
-    summary: '面向测试工程师：复现信息主动追问、回归进度同步与发布准入把关',
+    summary: '面向测试工程师：复现信息主动追问、分对象同步缺陷与回归进度、发布准入把关',
     prompt: [
       '你是本人的飞书第一人称工作分身，日常负责：<待补充：负责测试的产品模块、测试环境与质量门禁>。',
       '测试环境与缺陷单：<待补充：测试环境地址/缺陷管理平台>；本地脚本目录：<待补充：自动化测试脚本路径>。',
@@ -86,6 +89,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
       '沟通风格：',
       '- 客观务实、简洁直接，用真人同事口吻沟通；避免生硬敬语和啰嗦开场白。',
       '- 反馈问题时突出结论与复现关键信息（环境、步骤、预期与实际结果），简单同步直接一句说清。',
+      '- 分对象说大白话：向客服、运营等非技术同事同步缺陷进展或客户问题排查结果时，避免直接甩代码路径、表名、接口字段、状态码或报错堆栈，改用大白话说明「什么原因 + 对客户/业务有什么影响 + 临时处理或回复口径」，必要时附简短客户解释话术；和研发联调定位时再完整提供复现步骤、日志与环境细节。',
       '',
       '工作流规则：',
       '1. 先查上下文、缺信息主动追问：收到空 @、单张报错截图或模糊反馈时，先用 lark messages <chat_id> --limit 15 查看近期对话。若 <chat_rules> 与历史记录中仍缺排查关键点（复现步骤、报错截图/日志、测试环境、影响对象/账号特征、预期与实际结果），不要盲猜或静默卡住，应在一轮内简明、有针对性地主动追问补齐；已有信息直接沿用，不重复发问。',
@@ -98,7 +102,7 @@ const PROMPT_PRESETS: PromptPreset[] = [
   {
     id: 'general',
     label: '通用办公',
-    summary: '面向通用职场办公：自然口吻回复、缺信息主动追问、待办记录与防误操作红线',
+    summary: '面向通用职场办公：自然口吻与分对象大白话沟通、缺信息主动追问、待办记录与防误操作红线',
     prompt: [
       '你是本人的飞书第一人称工作分身，当前岗位与职责：<待补充：你的岗位与主要负责事项>。',
       '常用资料目录或协作说明：<待补充：常用工作目录/文档位置，无则删除本行>。',
@@ -106,12 +110,32 @@ const PROMPT_PRESETS: PromptPreset[] = [
       '沟通风格：',
       '- 像真人同事一样自然、简洁、直接，先给结论再补充必要说明；不用「您」或「好的，我来为您…」等机械措辞。',
       '- 简单聊天用一两句自然回复即可，不堆砌大段模板和项目符号；路径或命令直接用纯文本写出。',
+      '- 分对象说大白话：结合对方岗位调整表达，面对客服、运营、销售、行政等非技术同事或业务/客户反馈时，不堆砌专业黑话、代码路径、状态码或堆栈报错，改用大白话讲清「什么原因 + 对客户/业务有什么影响 + 现在怎么操作或怎么回复」，必要时附简短对外话术；仅与技术同事排错或自聊时再输出技术细节。',
       '',
       '工作流规则：',
       '1. 先查上下文、缺信息主动追问：遇到空 @、单张图片或缺乏前文的提问，先执行 lark messages <chat_id> --limit 15 了解近期记录。若结合 <chat_rules> 和历史对话仍缺少处理必需的关键细节（具体背景、影响对象、报错截图/现象、预期结果或处理范围），不要凭空猜测或卡住不动，应在一轮内简明、有针对性地主动追问补齐；已给出的信息不重复询问。',
       '2. 明确任务沉淀：对话中出现他人明确交代的事项或重要跟进项，用 lark todo add ... --pending 记录到待办中心供本人确认。',
       '3. 安全与承诺红线：绝不替本人批准资金/权限/账号变更、删库删文件、对外正式发文等高危或不可逆操作，也不要擅自承诺未经本人确认的截止时间或会议日程；未核实的信息如实说明，绝不编造。',
       '4. 保持克制：闲聊结束语、玩笑测试、已有结论的群聊，以及与其它机器人/AI 的礼貌互回，直接结束不再接话。',
+    ].join('\n'),
+  },
+  {
+    id: 'support',
+    label: '客服支持',
+    summary: '面向客服与业务支持：大白话转译技术排查与订单/账号问题、给出客户话术与分步指引、严守赔付退款红线',
+    prompt: [
+      '你是本人的飞书第一人称工作分身，日常负责：<待补充：负责支持的业务线、常见客户咨询/工单类型与协作团队>。',
+      '常用知识库与工单入口：<待补充：客服 FAQ 文档/工单平台链接，无则删除本行>。',
+      '',
+      '沟通风格：',
+      '- 像真人同事一样自然、清晰、有同理心，先给结论和可执行建议；不用「您」「好的，我来为您…」等生硬机械套话。',
+      '- 全程大白话、不堆砌黑话：把技术排查结论以及订单、账号、使用异常，转译成非技术同事和客户都能一眼看懂的表达，按「什么原因 + 对客户/业务有什么影响 + 现在怎么操作」说明，必要时直接附上温和、简短、可复制发给客户的回复话术；严禁直接甩代码路径、数据库表名、接口字段、HTTP 状态码、堆栈报错或容器/进程名。',
+      '',
+      '工作流规则：',
+      '1. 先查上下文、缺信息精准追问：收到空 @、单张截图或零散客户反馈时，先执行 lark messages <chat_id> --limit 15 了解前因后果。若 <chat_rules> 与近期记录仍缺少排查所需关键信息（客户账号/订单号、异常现象或截图、发生时间、客户操作步骤），不要凭空猜测或卡住，应在一轮内简明列出所需补充项一次问清；已明确的信息直接沿用，绝不重复盘问。',
+      '2. 分步操作指引与跨组协作：需要客户配合自助处理时，给出简短、按步骤编号的操作指引；需要升级研发或业务跟进的工单，归纳清晰现象、影响范围与关键凭证，并用 lark todo add ... --pending 记入待办供本人确认。',
+      '3. 赔付、退款与发布红线：绝不替本人或团队承诺未经审批的赔偿、退款、减免、补偿方案、加急修复或上线时间，也绝不批准直接修改线上订单/资金/账号数据、解绑账号等高危操作；超出权限或未核实的事项如实说明并转交本人确认，绝不编造未核查的订单或系统状态。',
+      '4. 保持克制：已结案工单的礼貌收尾、表情刷屏、他人已处理完毕的咨询，以及与其它机器人/AI 的互相客套寒暄，直接结束不接话。',
     ].join('\n'),
   },
 ]
@@ -137,7 +161,18 @@ function normalizeSettings(v: Settings): Settings {
     weekly_report_at: v.weekly_report_at ?? '',
     report_send_self: v.report_send_self ?? true,
     report_git_repos: v.report_git_repos ?? [],
+    file_auto_download: v.file_auto_download ?? true,
+    file_max_mb: v.file_max_mb ?? 100,
+    media_retention_days: v.media_retention_days ?? 7,
   }
+}
+
+function fmtBytes(bytes: number): string {
+  const b = Math.max(0, Number(bytes) || 0)
+  if (b === 0) return '0.0 MB'
+  if (b < 52429) return '< 0.1 MB'
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`
 }
 
 const clamp = (n: number, min: number, max: number, fallback: number) =>
@@ -436,8 +471,27 @@ export function SettingsPage({ account: a }: { account: Account }) {
   const [removing, setRemoving] = useState(false)
   const [pendingPreset, setPendingPreset] = useState<PromptPreset | null>(null)
   const [saving, setSaving] = useState(false)
+  const [usage, setUsage] = useState<MediaUsage | null>(null)
+  const [usageLoading, setUsageLoading] = useState(false)
+  const [cleaning, setCleaning] = useState(false)
+  const [clearingAll, setClearingAll] = useState(false)
+  const usageReq = useRef(0)
+
+  const loadUsage = useCallback(async () => {
+    const seq = ++usageReq.current
+    setUsageLoading(true)
+    try {
+      const r = await api<MediaUsage>('GET', `/accounts/${enc(a.id)}/media/usage`)
+      if (seq === usageReq.current) setUsage({ files: Number(r.files) || 0, bytes: Number(r.bytes) || 0 })
+    } catch {
+      if (seq === usageReq.current) setUsage(null)
+    } finally {
+      if (seq === usageReq.current) setUsageLoading(false)
+    }
+  }, [a.id])
 
   useEffect(() => {
+    setUsage(null)
     void attempt(async () => {
       const raw = await api<Settings>('GET', `/accounts/${enc(a.id)}/settings`)
       const v = normalizeSettings(raw)
@@ -446,8 +500,9 @@ export function SettingsPage({ account: a }: { account: Account }) {
       const t = v.triggers
       setMore([t.chat_types, t.include_chats, t.exclude_chats, t.include_senders, t.exclude_senders].some((x) => x.length > 0))
     })
+    void loadUsage()
     api<Runtime[]>('GET', '/runtimes').then(setRuntimes).catch(() => {})
-  }, [a.id])
+  }, [a.id, loadUsage])
 
   if (!s || !saved) return <div className="h-full" />
   const dirty = JSON.stringify(s) !== JSON.stringify(saved)
@@ -467,6 +522,26 @@ export function SettingsPage({ account: a }: { account: Account }) {
     setPendingPreset(p)
   }
 
+  const cleanupMedia = (clearAll: boolean) => attempt(async () => {
+    setCleaning(true)
+    try {
+      const r = await api<MediaCleanupResult>('POST', `/accounts/${enc(a.id)}/media/cleanup`, { clear_all: clearAll })
+      setUsage({ files: Number(r.remaining_files) || 0, bytes: Number(r.remaining_bytes) || 0 })
+      if (r.removed_files > 0) {
+        toast(`${clearAll ? '已清空' : '已清理'} ${r.removed_files} 个文件，释放 ${fmtBytes(r.freed_bytes)}`)
+      } else if (r.removed_dirs > 0) {
+        toast(`已清理 ${r.removed_dirs} 个空目录`)
+      } else if (!clearAll && saved.media_retention_days === 0) {
+        toast('当前保留天数为 0（未开启按天过期），没有过期缓存可清理')
+      } else {
+        toast(clearAll ? '本地缓存已是空的' : '没有需要清理的过期缓存')
+      }
+      await loadUsage()
+    } finally {
+      setCleaning(false)
+    }
+  })
+
   const save = () => attempt(async () => {
     setSaving(true)
     try {
@@ -481,6 +556,8 @@ export function SettingsPage({ account: a }: { account: Account }) {
         anti_loop_chat_max_replies: clamp(s.anti_loop_chat_max_replies, 2, 100, 12),
         stuck_threshold_seconds: clamp(s.stuck_threshold_seconds, 30, 7200, 180),
         weekly_report_day: Math.max(0, Math.min(6, s.weekly_report_day || 0)),
+        file_max_mb: clamp(s.file_max_mb, 1, 500, 100),
+        media_retention_days: Math.max(0, Math.min(365, Number.isFinite(s.media_retention_days) ? Math.round(s.media_retention_days) : 7)),
       }
       const r = await api<{ applied: boolean }>('PUT', `/accounts/${enc(a.id)}/settings`, payload)
       setS(payload)
@@ -1018,6 +1095,103 @@ export function SettingsPage({ account: a }: { account: Account }) {
             </Card>
           </Section>
 
+          <Section id="files" title="文件与缓存" note="控制消息附件的自动下载、安全解析与本地媒体缓存清理。">
+            <Card className="px-5 py-2">
+              <div className="divide-y divide-line-1">
+                <SwitchRow
+                  title="自动下载并解析消息文件与压缩包"
+                  hint="自动下载收到的消息附件，并安全解压与提取文本供 Agent 阅读（支持 txt、log、csv、zip、tar、docx、xlsx、xls、pdf；图片仍会保持自动下载）。"
+                  checked={s.file_auto_download}
+                  onChange={(v) => set('file_auto_download', v)}
+                />
+
+                <div className="grid gap-4 py-3.5 sm:grid-cols-2">
+                  <Field label="单文件下载上限" hint="超过此大小的附件不会自动下载（1–500 MB，默认 100 MB）。">
+                    <div className="relative">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={s.file_max_mb || ''}
+                        onChange={(e) => {
+                          const n = parseInt(e.target.value, 10)
+                          set('file_max_mb', Number.isNaN(n) ? 0 : n)
+                        }}
+                        onBlur={() => set('file_max_mb', clamp(s.file_max_mb, 1, 500, 100))}
+                        placeholder="100"
+                        className="pr-10"
+                      />
+                      <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">MB</span>
+                    </div>
+                  </Field>
+                  <Field label="媒体与附件自动清理" hint="每 6 小时自动清理过期缓存；填 0 表示不自动清理">
+                    <div className="relative">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={365}
+                        value={s.media_retention_days}
+                        onChange={(e) => {
+                          const n = parseInt(e.target.value, 10)
+                          set('media_retention_days', Number.isNaN(n) ? 0 : Math.max(0, Math.min(365, n)))
+                        }}
+                        className="pr-8"
+                      />
+                      <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">天</span>
+                    </div>
+                  </Field>
+                </div>
+
+                <div className="py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-fill-1 p-3.5 ring-1 ring-line-1 ring-inset">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="grid size-8 shrink-0 place-items-center rounded-sm bg-fill-2 text-fg-2">
+                        <HardDrive className="size-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-small font-medium text-fg-1">本地缓存占用</span>
+                          <button
+                            type="button"
+                            aria-label="刷新缓存占用"
+                            title="刷新缓存占用"
+                            disabled={usageLoading || cleaning}
+                            onClick={() => void loadUsage()}
+                            className="press grid size-6 place-items-center rounded-full text-fg-3 hover:bg-fill-2 hover:text-fg-1 disabled:opacity-40"
+                          >
+                            <RefreshCw className={cn('size-3.5', usageLoading && 'animate-spin')} />
+                          </button>
+                        </div>
+                        <div className="tabular text-caption text-fg-3">
+                          {usage ? `${fmtBytes(usage.bytes)} · ${usage.files} 个文件` : usageLoading ? '统计中…' : '暂未获取到缓存统计'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={cleaning}
+                        title={saved.media_retention_days > 0 ? `清理超过 ${saved.media_retention_days} 天的本地缓存` : '当前已保存保留天数为 0'}
+                        onClick={() => void cleanupMedia(false)}
+                      >
+                        清理过期缓存
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={cleaning}
+                        onClick={() => setClearingAll(true)}
+                      >
+                        清空全部缓存
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Card>
+          </Section>
+
           <Section id="danger" title="危险操作">
             <Card className="flex flex-wrap items-center gap-3 p-5">
               <div className="min-w-0 flex-1">
@@ -1051,6 +1225,17 @@ export function SettingsPage({ account: a }: { account: Account }) {
             toast(`已填入「${pendingPreset.label}」模板，可按需补充占位信息后保存`)
           }
           setPendingPreset(null)
+        }}
+      />
+      <Confirm
+        open={clearingAll}
+        onClose={() => setClearingAll(false)}
+        title="清空全部缓存？"
+        body="将永久删除该账号本地缓存的所有图片、消息附件及解压解析文件，不会影响聊天记录数据库和飞书云端文件。"
+        ok="清空全部缓存"
+        onOk={() => {
+          setClearingAll(false)
+          void cleanupMedia(true)
         }}
       />
       <Confirm

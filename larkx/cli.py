@@ -740,28 +740,78 @@ def cmd_history(args):
     return 0
 
 
+def _print_download_summary(info: dict):
+    if info.get('path'):
+        print(f"已下载: {info['path']} ({info.get('size', 0)} 字节)")
+    if info.get('kind'):
+        print(f"类型: {info['kind']}")
+    if info.get('parsed_text'):
+        print(f"解析文本: {info['parsed_text']}")
+    if info.get('extracted_dir'):
+        print(f"解压目录: {info['extracted_dir']}")
+    entries = info.get('entries') or []
+    if entries:
+        print(f'包含文件 ({len(entries)}):')
+        for e in entries[:30]:
+            print(f'  - {e}')
+        if len(entries) > 30:
+            print(f'  ... 共 {len(entries)} 项')
+    ex_imgs = info.get('extracted_images') or []
+    if ex_imgs:
+        print(f'提取图片 ({len(ex_imgs)}):')
+        for img in ex_imgs:
+            if img.get('path'):
+                print(f'  - {img["path"]}')
+    if info.get('note'):
+        print(f"提示: {info['note']}")
+    if info.get('error'):
+        print(f"错误: {info['error']}", file=sys.stderr)
+
+
 def cmd_download(args):
-    from .media import download, extract_images, extract_resource_key, message_resource_url
+    from . import files
+    from .media import (
+        MAX_AUTO_FILE_MB,
+        _SAFE_NAME,
+        _safe_filename,
+        detect_image_ext,
+        download,
+        download_message_file,
+        extract_file,
+        extract_images,
+        extract_resource_key,
+        media_dir,
+        message_resource_url,
+    )
     auth = LarkAuth(args.account)
     auth.require_valid()
     file_host = auth.region.file_host
+    msg = None
+    key = ''
     if args.key:
         if not args.chat:
             print('--key 需要配合 --chat <chat_id>', file=sys.stderr)
             return 1
-        url = message_resource_url(args.msg_id or '0', args.key, args.chat, host=file_host)
-        msg = None
+        key = args.key
+        url = message_resource_url(args.msg_id or '0', key, args.chat, host=file_host)
     else:
+        if not args.msg_id:
+            print('请提供消息 id 或使用 --key/--chat 直接指定', file=sys.stderr)
+            return 1
         st = Storage(account_id=args.account)
-        rows = None
-        if args.chat:
-            rows = st.get_messages(args.chat, limit=500)
-            rows = [r for r in rows if r.msg_id == args.msg_id]
-        else:
-            from .storage.models import Message
-            s = st.Session()
-            rows = s.query(Message).filter_by(msg_id=args.msg_id).all()
-            s.close()
+        try:
+            if args.chat:
+                rows = st.get_messages(args.chat, limit=500)
+                rows = [r for r in rows if r.msg_id == args.msg_id]
+            else:
+                from .storage.models import Message
+                s = st.Session()
+                try:
+                    rows = s.query(Message).filter_by(msg_id=args.msg_id).all()
+                finally:
+                    s.close()
+        finally:
+            st.close()
         if not rows:
             print(f'本地未找到消息 {args.msg_id}(可用 --key/--chat 直接指定)', file=sys.stderr)
             return 1
@@ -783,12 +833,51 @@ def cmd_download(args):
             print(f'消息 {args.msg_id} 类型为 {r.msg_type_name},没有可下载资源', file=sys.stderr)
             return 1
         url = message_resource_url(r.msg_id, key, r.chat_id, host=file_host)
-    out = args.out
-    if not out:
-        print('必须指定 -o/--out 保存路径', file=sys.stderr)
+
+    out = getattr(args, 'out', '') or ''
+    if out:
+        path, content_type, n = download(auth, url, out)
+        print(f'已下载: {path} ({content_type}, {n} 字节)')
+        return 0
+
+    cfg = accounts.get_settings(args.account)
+    max_mb = max(1, int(cfg.get('file_max_mb') or MAX_AUTO_FILE_MB))
+    max_bytes = max_mb * 1024 * 1024
+    if msg and extract_file(msg.get('msg_type', 0), msg.get('content_data') or {}):
+        info = download_message_file(auth, msg, account_id=args.account, max_bytes=max_bytes)
+        _print_download_summary(info)
+        return 1 if (info.get('error') and not info.get('path')) else 0
+
+    chat_id = str((msg.get('chat_id') if msg else args.chat) or os.environ.get('LARKX_CHAT_ID') or 'manual')
+    msg_id = str((msg.get('msg_id') if msg else args.msg_id) or '0')
+    safe_mid = _SAFE_NAME.sub('_', msg_id) or 'msg'
+    out_dir = media_dir(args.account or auth.account_id, chat_id) / 'files'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = ''
+    if msg and isinstance(msg.get('content_data'), dict):
+        raw_name = str(msg['content_data'].get('name') or '')
+    safe_name = _safe_filename(raw_name or key or 'resource')
+    dest = out_dir / f'{safe_mid}_{safe_name}'
+    tmp = dest.with_name(dest.name + '.tmp')
+    try:
+        _, content_type, n = download(auth, url, out_path=str(tmp), max_bytes=max_bytes)
+        if not dest.suffix:
+            with open(tmp, 'rb') as fp:
+                head = fp.read(64)
+            img_ext = detect_image_ext(head, content_type)
+            if img_ext:
+                dest = dest.with_suffix(img_ext)
+        os.replace(tmp, dest)
+    except Exception as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(f'下载失败: {e}', file=sys.stderr)
         return 1
-    path, content_type, n = download(auth, url, out)
-    print(f'已下载: {path} ({content_type}, {n} 字节)')
+    info = {'path': str(dest), 'size': n}
+    info.update(files.prepare_downloaded_file(dest))
+    _print_download_summary(info)
     return 0
 
 
@@ -997,7 +1086,7 @@ def main():
     p.add_argument('--key', help='直接指定资源 key(img_v3_*/file_v3_*),需配合 --chat')
     p.add_argument('--chat', help='chat_id(配合 --key 或加速本地查找)')
     p.add_argument('--index', type=int, default=1, help='富文本多图时下载第几张(从 1 开始)')
-    p.add_argument('-o', '--out', required=True, help='保存路径')
+    p.add_argument('-o', '--out', default='', help='保存路径(省略时自动下载到账号媒体目录并解压/解析)')
     p.set_defaults(fn=cmd_download)
     p = sub.add_parser('listen', parents=[acct], help='常驻接收消息')
     p.add_argument('--agent', action='store_true', help='接本地 coding agent 自动回复')

@@ -9,7 +9,7 @@ from ..auth import AuthExpired
 from .manager import Manager, NotFound
 from .schemas import (
     AccountCreate, AddAccount, ChatAgentIn, ChatProjectsIn, ChatPromptIn, CookieLogin,
-    DraftSendIn, DraftUpdateIn, HistoryIn, LoginStart, MemoryIn, MissedDismissIn,
+    DraftSendIn, DraftUpdateIn, HistoryIn, LoginStart, MediaCleanupIn, MemoryIn, MissedDismissIn,
     ProjectCreateIn, ProjectUpdateIn, ReportGenerateIn, ReportSendIn, ReportUpdateIn,
     ResetIn, SendIn, SessionInterruptIn, SettingsIn, SshExecIn, SshGuardCheckIn,
     SshServerIn, TakeoverPauseIn, TodoCreateIn, TodoUpdateIn,
@@ -106,6 +106,14 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     @r.put('/accounts/{account_id}/settings')
     async def put_settings(account_id: str, body: SettingsIn):
         return mgr.save_settings(account_id, body.model_dump())
+
+    @r.get('/accounts/{account_id}/media/usage')
+    async def media_usage(account_id: str):
+        return await asyncio.to_thread(mgr.media_usage, account_id)
+
+    @r.post('/accounts/{account_id}/media/cleanup')
+    async def media_cleanup(account_id: str, body: Optional[MediaCleanupIn] = None):
+        return await asyncio.to_thread(mgr.media_cleanup, account_id, bool(body.clear_all) if body else False)
 
     @r.post('/accounts/{account_id}/login/qr')
     async def login_qr(account_id: str, body: LoginStart = None):

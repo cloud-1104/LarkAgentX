@@ -27,9 +27,10 @@ from sqlalchemy import inspect as sa_inspect
 
 from larkx import accounts, cli, config, memory, reports
 from larkx.agent.antiloop import LoopGuard
-from larkx.agent.dispatcher import INSTRUCTIONS, AgentDispatcher
+from larkx.agent.dispatcher import INSTRUCTIONS, AgentDispatcher, _merge_messages, build_xml_message
 from larkx.auth import LarkAuth
 from larkx.client import LarkClient
+from larkx.listener import Listener
 from larkx.storage import Storage
 from larkx.storage.models import AgentRun
 from larkx.web import create_app, updater
@@ -657,6 +658,11 @@ class AntiLoopGuardTests(IsolatedTestCase):
         self.assertIn('排期', INSTRUCTIONS)
         self.assertIn('不可逆', INSTRUCTIONS)
         self.assertIn('编造', INSTRUCTIONS)
+        self.assertIn('客服', INSTRUCTIONS)
+        self.assertIn('非技术', INSTRUCTIONS)
+        self.assertIn('大白话', INSTRUCTIONS)
+        self.assertIn('黑话', INSTRUCTIONS)
+        self.assertIn('话术', INSTRUCTIONS)
 
     def test_courtesy_echo_suppression(self):
         guard = LoopGuard(self.base_cfg(anti_loop_enabled=True))
@@ -1701,6 +1707,240 @@ class P2PPeerResolutionTests(IsolatedTestCase):
             rows2 = mgr.chats(acct_id)
             self.assertEqual(len(rows2), 1)
             self.assertEqual(mock_api.call_count, 1)
+
+
+# =====================================================================
+# 14. 发送者部门 / 岗位自动查询与 <sender> XML 注入
+# =====================================================================
+class SenderProfileTests(IsolatedTestCase):
+    def _make_stub_client(self, my_user_id: str = '7000001') -> LarkClient:
+        c = LarkClient.__new__(LarkClient)
+        c.auth = argparse.Namespace(user_id=my_user_id)
+        c.log = MagicMock()
+        c._user_profiles = {}
+        return c
+
+    def test_client_get_user_profile_v1_v2_and_cache(self):
+        client = self._make_stub_client()
+
+        # 1) V1 提供 departmentName，V2 提供 B-JOBTITLE(JSON) -> 合并并缓存
+        def fake_api(cmd, data=None, raw=None):
+            if cmd == 'users.PullUserProfileRequest':
+                return {'departmentName': '运营部'}
+            if cmd == 'users.PullUserProfileV2Request':
+                return {
+                    'profile': {
+                        'fields': [
+                            {'key': 'B-JOBTITLE', 'strFieldVal': '{"text": "客服专员"}'},
+                        ]
+                    }
+                }
+            raise AssertionError(f'unexpected cmd: {cmd}')
+
+        with patch.object(client, 'api', side_effect=fake_api) as mock_api:
+            prof1 = client.get_user_profile('7001001')
+            self.assertEqual(prof1, {'dept': '运营部', 'title': '客服专员'})
+            self.assertEqual(mock_api.call_count, 2)
+
+            # 再次查询命中缓存，不重复打飞书接口
+            prof2 = client.get_user_profile('7001001')
+            self.assertEqual(prof2, {'dept': '运营部', 'title': '客服专员'})
+            self.assertEqual(mock_api.call_count, 2)
+
+        # 2) V1 已含 departmentName 与 jobTitle 时，单次 API 即可完成且重复查询命中缓存(仅 1 次调用)
+        with patch.object(client, 'api', return_value={'departmentName': '研发部', 'jobTitle': '后端工程师'}) as mock_api_v1:
+            self.assertEqual(client.get_user_profile('7001002'), {'dept': '研发部', 'title': '后端工程师'})
+            self.assertEqual(client.get_user_profile('7001002'), {'dept': '研发部', 'title': '后端工程师'})
+            self.assertEqual(mock_api_v1.call_count, 1)
+
+        # 3) V2 异常不应丢失 V1 已查到的 departmentName
+        def fake_api_v2_fail(cmd, data=None, raw=None):
+            if cmd == 'users.PullUserProfileRequest':
+                return {'departmentName': '市场部'}
+            raise RuntimeError('v2 timeout')
+
+        with patch.object(client, 'api', side_effect=fake_api_v2_fail):
+            self.assertEqual(client.get_user_profile('7001003'), {'dept': '市场部', 'title': ''})
+
+        # 4) V1 deptMetas 拼接 + V2 中文标签("职位") i18n_vals.zh_cn 解析
+        def fake_api_metas(cmd, data=None, raw=None):
+            if cmd == 'users.PullUserProfileRequest':
+                return {
+                    'departments': {
+                        'deptMetas': [
+                            {'name': {'defaultVal': '产品中心', 'i18nVals': {'zh_cn': '产品中心'}}},
+                            {'name': '设计组'},
+                        ]
+                    }
+                }
+            return {
+                'profile': {
+                    'fields': [
+                        {
+                            'key': 'CUSTOM_99',
+                            'i18nNames': {'defaultVal': '职位', 'i18nVals': {'zh_cn': '职位'}},
+                            'strFieldVal': json.dumps({
+                                'default_val': 'UX Designer',
+                                'i18n_vals': {'zh_cn': '交互设计师'},
+                            }, ensure_ascii=False),
+                        }
+                    ]
+                }
+            }
+
+        with patch.object(client, 'api', side_effect=fake_api_metas):
+            self.assertEqual(client.get_user_profile('7001004'), {'dept': '产品中心/设计组', 'title': '交互设计师'})
+
+    def test_client_get_user_profile_v2_department_json_fallback(self):
+        client = self._make_stub_client()
+        dept_json = json.dumps({
+            'department_paths': [
+                {
+                    'department_nodes': [
+                        {'department_name': {'i18n_vals': {'zh_cn': '华东大区'}}},
+                        {'department_name': {'default_val': '客服一组'}},
+                    ]
+                }
+            ]
+        }, ensure_ascii=False)
+
+        def fake_api(cmd, data=None, raw=None):
+            if cmd == 'users.PullUserProfileRequest':
+                return {}
+            if cmd == 'users.PullUserProfileV2Request':
+                return {
+                    'profile': {
+                        'fields': [
+                            {'key': 'B-DEPARTMENT', 'strFieldVal': dept_json},
+                            {'key': 'C-JOBTITLE', 'strFieldVal': '  高级客服专员  '},
+                        ]
+                    }
+                }
+            raise AssertionError(f'unexpected cmd: {cmd}')
+
+        with patch.object(client, 'api', side_effect=fake_api):
+            self.assertEqual(
+                client.get_user_profile('7002001'),
+                {'dept': '华东大区/客服一组', 'title': '高级客服专员'},
+            )
+
+    def test_client_get_user_profile_failure_backoff_and_skip_system_ids(self):
+        client = self._make_stub_client()
+
+        # 1) 跳过系统 ID 与非法 ID，不发任何 API 请求
+        with patch.object(client, 'api') as mock_api:
+            for bad_id in ('1', '0', '', None, '1234', 'bot_sys'):
+                self.assertEqual(client.get_user_profile(bad_id), {'dept': '', 'title': ''})
+            mock_api.assert_not_called()
+
+        # 2) 失败退避：异常时返回空并缓存 600s，冷却期内不重打接口，过期后自动重试
+        now = 1_750_000_000.0
+        with patch('larkx.client.time.time', side_effect=[now, now + 100, now + 601]):
+            with patch.object(client, 'api', side_effect=RuntimeError('network down')) as mock_fail:
+                self.assertEqual(client.get_user_profile('7003001'), {'dept': '', 'title': ''})
+                self.assertEqual(client.get_user_profile('7003001'), {'dept': '', 'title': ''})
+                self.assertEqual(mock_fail.call_count, 1)
+
+            with patch.object(client, 'api', return_value={'departmentName': '法务部', 'position': '合规顾问'}) as mock_ok:
+                self.assertEqual(client.get_user_profile('7003001'), {'dept': '法务部', 'title': '合规顾问'})
+                self.assertEqual(mock_ok.call_count, 1)
+
+    def test_build_xml_message_sender_dept_title_single_and_merged(self):
+        self.assertIn('dept/title', INSTRUCTIONS)
+
+        # 1) 单条消息带 dept/title
+        xml_single = build_xml_message({
+            'chat_id': 'c_ops',
+            '_chat_name': '客诉支持群',
+            'chat_type_name': 'group',
+            'from_id': '7001001',
+            '_sender_name': '林小美',
+            '_sender_dept': '运营部',
+            '_sender_title': '客服专员',
+            'msg_id': 'm_p1',
+            'create_time': 1_750_000_000,
+            'content': '客户反馈导出失败了',
+        })
+        self.assertIn('<sender id="7001001" name="林小美" dept="运营部" title="客服专员"/>', xml_single)
+
+        # 2) 单条消息 dept/title 为空时省略属性
+        xml_empty = build_xml_message({
+            'chat_id': 'c_ops',
+            '_chat_name': '客诉支持群',
+            'chat_type_name': 'group',
+            'from_id': '7001002',
+            '_sender_name': '陈测试',
+            '_sender_dept': '',
+            '_sender_title': '',
+            'msg_id': 'm_p2',
+            'create_time': 1_750_000_010,
+            'content': '收到',
+        })
+        self.assertIn('<sender id="7001002" name="陈测试"/>', xml_empty)
+        self.assertNotIn('dept=', xml_empty)
+        self.assertNotIn('title=', xml_empty)
+
+        # 3) 合并消息保留首个非空 _sender_dept / _sender_title 并渲染到 <messages>
+        merged = _merge_messages([
+            {
+                'chat_id': 'c_ops',
+                '_chat_name': '客诉支持群',
+                'chat_type_name': 'group',
+                'from_id': '7001001',
+                '_sender_name': '林小美',
+                '_sender_dept': '运营部',
+                '_sender_title': '客服专员',
+                'msg_id': 'm_m1',
+                'create_time': 1_750_000_020,
+                'content': '第一条补充说明',
+            },
+            {
+                'chat_id': 'c_ops',
+                '_chat_name': '客诉支持群',
+                'chat_type_name': 'group',
+                'from_id': '7001001',
+                '_sender_name': '林小美',
+                '_sender_dept': '',
+                '_sender_title': '',
+                'msg_id': 'm_m2',
+                'create_time': 1_750_000_025,
+                'content': '第二条补充说明',
+            },
+        ])
+        self.assertEqual(merged['_sender_dept'], '运营部')
+        self.assertEqual(merged['_sender_title'], '客服专员')
+        xml_merged = build_xml_message(merged)
+        self.assertIn('<messages count="2">', xml_merged)
+        self.assertIn('<sender id="7001001" name="林小美" dept="运营部" title="客服专员"/>', xml_merged)
+
+        # 4) 合并消息均无 dept/title 时同样省略属性
+        merged_empty = _merge_messages([
+            {'chat_id': 'c_ops', 'from_id': '7001002', '_sender_name': '陈测试', 'msg_id': 'm_e1', 'create_time': 10, 'content': 'a'},
+            {'chat_id': 'c_ops', 'from_id': '7001002', '_sender_name': '陈测试', 'msg_id': 'm_e2', 'create_time': 11, 'content': 'b'},
+        ])
+        xml_merged_empty = build_xml_message(merged_empty)
+        self.assertIn('<sender id="7001002" name="陈测试"/>', xml_merged_empty)
+        self.assertNotIn('dept=', xml_merged_empty)
+        self.assertNotIn('title=', xml_merged_empty)
+
+    def test_listener_prepare_attaches_sender_profile_and_skips_self(self):
+        cfg = self.base_cfg()
+        lst = Listener(account_id='default', agent=False, cfg=cfg)
+        lst._auth = argparse.Namespace(user_id='7009999')
+        lst.client = MagicMock()
+        lst.client.get_user_profile = MagicMock(return_value={'dept': '运营部', 'title': '客服专员'})
+
+        other_msg = {'msg_id': 'm_o1', 'chat_id': 'c_1', 'from_id': '7001001', 'msg_type': 4, 'content_data': {}}
+        asyncio.run(lst._prepare_images(other_msg))
+        self.assertEqual(other_msg['_sender_dept'], '运营部')
+        self.assertEqual(other_msg['_sender_title'], '客服专员')
+        lst.client.get_user_profile.assert_called_once_with('7001001')
+
+        # 自己发的消息（如自聊）不查发送者资料
+        self_msg = {'msg_id': 'm_s1', 'chat_id': 'c_self', 'from_id': '7009999', 'msg_type': 4, 'content_data': {}}
+        asyncio.run(lst._prepare_images(self_msg))
+        self.assertNotIn('_sender_dept', self_msg)
+        self.assertEqual(lst.client.get_user_profile.call_count, 1)
 
 
 if __name__ == '__main__':

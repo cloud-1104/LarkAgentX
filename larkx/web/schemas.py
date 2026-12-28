@@ -86,7 +86,15 @@ class SettingsIn(BaseModel):
     weekly_report_at: str = Field('', pattern=r'^(([01]\d|2[0-3]):[0-5]\d)?$')
     report_send_self: bool = True
     report_git_repos: List[str] = Field(default_factory=list, max_length=30)
+    # 附件自动下载与媒体缓存清理
+    file_auto_download: bool = True
+    file_max_mb: int = Field(100, ge=1, le=500)
+    media_retention_days: int = Field(7, ge=0, le=365)
     triggers: TriggersIn = Field(default_factory=TriggersIn)
+
+
+class MediaCleanupIn(BaseModel):
+    clear_all: bool = False
 
 
 class SendIn(BaseModel):

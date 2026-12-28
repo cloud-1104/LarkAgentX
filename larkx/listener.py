@@ -62,6 +62,7 @@ class Listener:
         self.locks = []
         self._background = None      # 定时任务、每日回顾、补收(跑在 client.loop 上)
         self._catchup_from = None    # 需要补收时,从这个时间点之后有动静的会话开始核对
+        self._last_media_cleanup = 0.0
 
     @property
     def active(self) -> bool:
@@ -303,6 +304,8 @@ class Listener:
     CATCHUP_MAX = 500          # 每轮最多补拉多少条
     CATCHUP_PER_CHAT = 200     # 每个会话最多补最近这么多条
     CATCHUP_SLACK = 300        # 本机和服务端的时钟可能差一点,定起点时往前多留 5 分钟
+    CLEANUP_INITIAL_DELAY = 60 # 启动后 60 秒执行首次媒体缓存清理
+    CLEANUP_EVERY = 21600      # 每 6 小时自动清理一次过期媒体与附件缓存
 
     async def _background_loop(self):
         if self.dispatcher:
@@ -310,7 +313,8 @@ class Listener:
                 await self.dispatcher.restore()
             except Exception as e:
                 self.log.warning(f'恢复上次没处理完的消息失败: {e}')
-        last_check = time.time()
+        started_at = time.time()
+        last_check = started_at
         while True:
             await asyncio.sleep(self.TICK)
             try:
@@ -321,6 +325,7 @@ class Listener:
                 elif time.time() - last_check >= self.CATCHUP_EVERY and self.state == 'running':
                     await self._catch_up(last_check - 60)
                     last_check = time.time()
+                await self._maybe_cleanup_media(started_at)
                 if self.dispatcher:
                     await self._run_due_tasks()
                     await self._maybe_review()
@@ -330,6 +335,25 @@ class Listener:
                 raise
             except Exception as e:
                 self.log.warning(f'后台任务出错: {e}')
+
+    async def _maybe_cleanup_media(self, started_at: float = 0.0):
+        days = int(self.cfg.get('media_retention_days') or 0)
+        if days <= 0:
+            return
+        now = time.time()
+        if self._last_media_cleanup == 0.0:
+            if started_at and (now - started_at) < self.CLEANUP_INITIAL_DELAY:
+                return
+        elif (now - self._last_media_cleanup) < self.CLEANUP_EVERY:
+            return
+        self._last_media_cleanup = now
+        res = await asyncio.to_thread(media.cleanup_media, self.account_id, days)
+        if res.get('removed_files') or res.get('removed_dirs'):
+            freed_mb = res.get('freed_bytes', 0) / (1024 * 1024)
+            self.log.info(
+                f'自动清理过期媒体缓存（保留 {days} 天）: 删除 {res["removed_files"]} 个文件、'
+                f'{res["removed_dirs"]} 个空目录，释放 {freed_mb:.2f} MB'
+            )
 
     async def _catch_up(self, since: float):
         """核对 since 之后有更新的会话,把 WS 没推到的消息拉回来入库(太久以前的只入库不回复)。
@@ -498,15 +522,48 @@ class Listener:
         await reply_fn(chat_id, text, anchor or None, None if anchor else msg.get('msg_id'))
 
     async def _prepare_images(self, msg: dict):
-        """只有确定要交给 agent 的消息才按需下载图片,避免对无关群聊浪费流量和磁盘。"""
-        if not (msg.get('_raw_images') or media.extract_images(msg.get('msg_type', 0), msg.get('content_data') or {})):
-            return
-        try:
-            imgs = await asyncio.to_thread(media.download_message_images, self._auth, msg, self.account_id)
-            if imgs:
-                msg['_images'] = imgs
-        except Exception as e:
-            self.log.warning(f'准备消息图片失败 msg={msg.get("msg_id")}: {e}')
+        """只有确定要交给 agent 的消息才按需下载图片、文件附件并查询发送者部门/岗位，避免对无关群聊浪费流量与接口请求。"""
+        imgs = list(msg.get('_images') or [])
+        if msg.get('_raw_images') or media.extract_images(msg.get('msg_type', 0), msg.get('content_data') or {}):
+            try:
+                downloaded = await asyncio.to_thread(media.download_message_images, self._auth, msg, self.account_id)
+                if downloaded:
+                    imgs.extend(downloaded)
+            except Exception as e:
+                self.log.warning(f'准备消息图片失败 msg={msg.get("msg_id")}: {e}')
+
+        if self.cfg.get('file_auto_download', True) and media.extract_file(msg.get('msg_type', 0), msg.get('content_data') or {}):
+            max_mb = max(1, int(self.cfg.get('file_max_mb') or media.MAX_AUTO_FILE_MB))
+            max_bytes = max_mb * 1024 * 1024
+            try:
+                info = await asyncio.to_thread(
+                    media.download_message_file, self._auth, msg, self.account_id, max_bytes
+                )
+                if info:
+                    msg['_files'] = [info]
+                    for ex_img in (info.get('extracted_images') or [])[:5]:
+                        if len(imgs) >= media.MAX_AUTO_IMAGES:
+                            break
+                        if ex_img.get('path'):
+                            imgs.append(ex_img)
+            except Exception as e:
+                self.log.warning(f'准备消息文件失败 msg={msg.get("msg_id")}: {e}')
+
+        if imgs:
+            msg['_images'] = imgs
+
+        from_id = str(msg.get('from_id') or '').strip()
+        my_uid = str(getattr(getattr(self, '_auth', None), 'user_id', '') or '')
+        if from_id and from_id != my_uid and self.client is not None:
+            try:
+                prof = await asyncio.to_thread(self.client.get_user_profile, from_id)
+                if isinstance(prof, dict):
+                    msg['_sender_dept'] = prof.get('dept') or ''
+                    msg['_sender_title'] = prof.get('title') or ''
+            except Exception as e:
+                self.log.debug(f'获取发送者部门/岗位失败 uid={from_id}: {e}')
+
+    _prepare_media = _prepare_images
 
     def _ack(self, msg: dict):
         """收到要处理的消息先点个 👌。注意:点在别人的消息上,那条消息会变成已读。"""

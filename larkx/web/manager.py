@@ -13,7 +13,7 @@ from datetime import datetime
 
 from loguru import logger
 
-from .. import accounts, memory, profile, reports, ssh, ssh_guard, tasks
+from .. import accounts, media, memory, profile, reports, ssh, ssh_guard, tasks
 from ..agent import get_backend
 from ..agent.backend import BACKENDS, list_models
 from ..auth import AuthExpired, LarkAuth
@@ -393,6 +393,9 @@ class Manager:
             'weekly_report_at': cfg.get('weekly_report_at') or '',
             'report_send_self': bool(cfg.get('report_send_self', True)),
             'report_git_repos': list(cfg.get('report_git_repos') or []),
+            'file_auto_download': bool(cfg.get('file_auto_download', True)),
+            'file_max_mb': int(cfg.get('file_max_mb') or 100),
+            'media_retention_days': int(cfg.get('media_retention_days') if cfg.get('media_retention_days') is not None else 7),
             'triggers': cfg['triggers'],
         }
 
@@ -425,8 +428,16 @@ class Manager:
             if m and m not in seen_markers:
                 seen_markers.add(m)
                 anti_loop_ai_markers.append(m)
+        media_fields = {}
+        if 'file_auto_download' in data:
+            media_fields['file_auto_download'] = bool(data['file_auto_download'])
+        if 'file_max_mb' in data and data['file_max_mb'] is not None:
+            media_fields['file_max_mb'] = max(1, min(500, int(data['file_max_mb'])))
+        if 'media_retention_days' in data and data['media_retention_days'] is not None:
+            media_fields['media_retention_days'] = max(0, min(365, int(data['media_retention_days'])))
         data = {
             **data,
+            **media_fields,
             'workdir': workdir,
             'allowed_dirs': allowed_dirs,
             'report_git_repos': report_git_repos,
@@ -435,6 +446,31 @@ class Manager:
         accounts.update_meta(account_id, name=(data.get('remark') or '').strip(), autostart=bool(data.get('autostart')))
         accounts.save_settings(account_id, data)
         return {'applied': self._apply_running(account_id)}
+
+    def media_usage(self, account_id: str) -> dict:
+        """统计账号媒体与附件缓存目录占用的文件数与字节数。在线程里调。"""
+        account_id = self.require(account_id)
+        usage = media.media_disk_usage(account_id)
+        return {
+            'files': int(usage.get('files') or 0),
+            'bytes': int(usage.get('bytes') or 0),
+        }
+
+    def media_cleanup(self, account_id: str, clear_all: bool = False) -> dict:
+        """清理账号的媒体与附件缓存。在线程里调。"""
+        account_id = self.require(account_id)
+        cfg = accounts.get_settings(account_id)
+        raw_days = cfg.get('media_retention_days')
+        retention_days = int(raw_days) if raw_days is not None else 7
+        res = media.cleanup_media(account_id, retention_days=retention_days, clear_all=bool(clear_all))
+        remaining = media.media_disk_usage(account_id)
+        return {
+            'removed_files': int(res.get('removed_files') or 0),
+            'removed_dirs': int(res.get('removed_dirs') or 0),
+            'freed_bytes': int(res.get('freed_bytes') or 0),
+            'remaining_files': int(remaining.get('files') or 0),
+            'remaining_bytes': int(remaining.get('bytes') or 0),
+        }
 
     def _apply_running(self, account_id: str) -> bool:
         """保存即生效:把新配置热更新进运行中的监听,不用重启(重启会丢掉排队中的消息)。"""

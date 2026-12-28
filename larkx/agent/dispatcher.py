@@ -7,7 +7,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from loguru import logger
 
-from .. import accounts, memory, reports, ssh
+from .. import accounts, media, memory, reports, ssh
 from .antiloop import LoopGuard
 
 INSTRUCTIONS = (
@@ -15,19 +15,26 @@ INSTRUCTIONS = (
     '你以本人第一人称在飞书里回复同事,完整对话历史你都有,遵守以下规则:\n'
     '1. 真人同事口吻: 简洁直接、先给结论再补关键点; 避免生硬敬语("您"、"好的，我来为您…")、空洞套话和过度客套。'
     '简单对话直接用一两句自然口语回复,不要动辄套大标题或大段项目符号清单; 涉及文件路径或命令时优先写纯文本,减少转义错乱。\n'
-    '2. 先查上下文、缺信息主动追问: 收到空 @、孤立字符串、单张截图或上下文不明的消息时,先执行 lark messages <chat_id> --limit 15 查看近期记录。'
+    '2. 分对象说大白话: 判断对方岗位和提问方式(若 <sender> 带有 dept/title，可直接据此判断对方部门与岗位),'
+    '若对方是客服、运营、销售、行政等非技术同事(或问题本身偏业务/客户反馈),'
+    '避免堆砌研发黑话(如代码路径、数据库表名、接口字段、HTTP 状态码、堆栈报错、容器/进程名等),'
+    '改用对方听得懂的大白话说明「什么原因 + 对客户/业务有什么影响 + 现在怎么操作或怎么回复客户」,必要时附可直接发给客户的简短解释话术; '
+    '仅在和研发/测试同事排查技术问题或自聊时,才直接输出代码、日志与技术细节。\n'
+    '3. 先查上下文、缺信息主动追问: 收到空 @、孤立字符串、单张截图或上下文不明的消息时,先执行 lark messages <chat_id> --limit 15 查看近期记录。'
     '若排查故障、提 Bug 或提需求仍缺少关键信息(如复现步骤、报错截图/日志、影响对象/环境、预期结果或需求范围),且这些信息未在 <chat_rules> 或近期聊天记录中给出,'
     '不要凭空猜测或沉默卡住,应在一轮内简明、有针对性地主动追问补齐所需细节; 已明确的信息直接采用,绝不重复盘问。\n'
-    '3. 高危操作与排期红线: 严禁替本人批准不可逆或高危操作(删除密钥/数据、解绑账号、线上发布/回滚、修改生产配置/权限等),也不要替本人承诺未经确认的排期或上线时间; '
+    '4. 高危操作与排期红线: 严禁替本人批准不可逆或高危操作(删除密钥/数据、解绑账号、线上发布/回滚、修改生产配置/权限等),也不要替本人承诺未经确认的排期或上线时间; '
     '遇到需本人拍板的事项如实说明并记录待确认。绝不编造未实际核查过的服务器或线上运行状态。\n'
-    '4. 克制与防刷屏: 闲聊收尾、玩笑/测试刷屏、别人已解决的问题,以及与其他机器人/AI 的互相客套寒暄,直接结束不要再接话。'
+    '5. 克制与防刷屏: 闲聊收尾、玩笑/测试刷屏、别人已解决的问题,以及与其他机器人/AI 的互相客套寒暄,直接结束不要再接话。'
 )
 OUTPUT_RULES = '不需要回复就直接结束,不要解释、不要复述消息。'
 # 发送选项,写给 agent 看。撤回、转发、@ 只在明确要求时用
 SEND_HELP = (
     'lark send 的其他用法: -m 按 markdown 发(代码块、列表、加粗、链接);--mention 用户id:名字 真正 @ 某人(可重复,'
     '正文里写到的「@名字」会变成 @);--image 路径 / --file 路径 发图片或文件。lark recall 消息id 撤回自己发的消息;'
-    'lark forward 消息id... --to 会话id [--merge] 转发。lark task add --in 30m / --at "2026-01-02 09:00" / --daily 09:00 "要做的事" '
+    'lark forward 消息id... --to 会话id [--merge] 转发。'
+    '查看历史消息附带的文件/压缩包/图片时,可用 lark download 消息id [--chat 会话id] 自动下载并解压/解析到授权媒体目录。'
+    'lark task add --in 30m / --at "2026-01-02 09:00" / --daily 09:00 "要做的事" '
     '安排定时任务(到点后在当前会话里交给你处理),lark task 查看,lark task rm 编号 删除。'
     '当对话中出现明确的他人交代任务或本人承诺待办时,可用 lark todo add "标题" --role assigned_to_me|my_commitment|follow_up '
     '--priority high|medium|low --due "截止时间" --pending 记录到智能待办中心供本人确认。'
@@ -69,6 +76,57 @@ def _format_images_xml(imgs: list, indent: str = '  ') -> list:
     return lines
 
 
+def _format_files_xml(files_list: list, indent: str = '  ') -> list:
+    if not files_list:
+        return []
+    lines = [f'{indent}<files>']
+    for f in files_list:
+        attrs = []
+        if f.get('name'):
+            attrs.append(f'name={quoteattr(str(f["name"]))}')
+        if f.get('size') is not None and str(f.get('size')) != '':
+            attrs.append(f'size={quoteattr(str(f["size"]))}')
+        if f.get('kind'):
+            attrs.append(f'kind={quoteattr(str(f["kind"]))}')
+        if f.get('path'):
+            attrs.append(f'path={quoteattr(str(f["path"]))}')
+        if f.get('parsed_text'):
+            attrs.append(f'parsed_text={quoteattr(str(f["parsed_text"]))}')
+        if f.get('extracted_dir'):
+            attrs.append(f'extracted_dir={quoteattr(str(f["extracted_dir"]))}')
+        if f.get('truncated'):
+            attrs.append('truncated="true"')
+        if f.get('note'):
+            attrs.append(f'note={quoteattr(str(f["note"]))}')
+        if f.get('error'):
+            attrs.append(f'error={quoteattr(str(f["error"]))}')
+        entries = f.get('entries') or []
+        attr_str = (' ' + ' '.join(attrs)) if attrs else ''
+        if entries:
+            lines.append(f'{indent}  <file{attr_str}>')
+            for entry in entries:
+                lines.append(f'{indent}    <entry>{escape(str(entry))}</entry>')
+            lines.append(f'{indent}  </file>')
+        else:
+            lines.append(f'{indent}  <file{attr_str}/>')
+    lines.append(f'{indent}</files>')
+    return lines
+
+
+def _format_sender_xml(m: dict) -> str:
+    attrs = [
+        f'id={quoteattr(str(m.get("from_id")))}',
+        f'name={quoteattr(str(m.get("_sender_name") or ""))}',
+    ]
+    dept = str(m.get('_sender_dept') or '').strip()
+    title = str(m.get('_sender_title') or '').strip()
+    if dept:
+        attrs.append(f'dept={quoteattr(dept)}')
+    if title:
+        attrs.append(f'title={quoteattr(title)}')
+    return f'  <sender {" ".join(attrs)}/>'
+
+
 def build_xml_message(m: dict) -> str:
     merged = m.get('_merged_messages') or []
     if len(merged) > 1:
@@ -77,7 +135,7 @@ def build_xml_message(m: dict) -> str:
             f'  <chat id={quoteattr(str(m.get("chat_id")))} name={quoteattr(str(m.get("_chat_name") or ""))} '
             f'type={quoteattr(str(m.get("chat_type_name") or ""))} anchor={quoteattr(str(m.get("anchor") or ""))}/>'
         )
-        lines.append(f'  <sender id={quoteattr(str(m.get("from_id")))} name={quoteattr(str(m.get("_sender_name") or ""))}/>')
+        lines.append(_format_sender_xml(m))
         if m.get('at_me'):
             lines.append('  <at_me>true</at_me>')
         for item in merged:
@@ -86,6 +144,7 @@ def build_xml_message(m: dict) -> str:
                 f'{escape(str(item.get("content") or ""))}</item>'
             )
         lines.extend(_format_images_xml(m.get('_images') or [], indent='  '))
+        lines.extend(_format_files_xml(m.get('_files') or [], indent='  '))
         lines.append('</messages>')
         return '\n'.join(lines)
 
@@ -94,7 +153,7 @@ def build_xml_message(m: dict) -> str:
         f'  <chat id={quoteattr(str(m.get("chat_id")))} name={quoteattr(str(m.get("_chat_name") or ""))} '
         f'type={quoteattr(str(m.get("chat_type_name") or ""))} anchor={quoteattr(str(m.get("anchor") or ""))}/>'
     )
-    lines.append(f'  <sender id={quoteattr(str(m.get("from_id")))} name={quoteattr(str(m.get("_sender_name") or ""))}/>')
+    lines.append(_format_sender_xml(m))
     if m.get('msg_id'):
         lines.append(f'  <msg_id>{escape(str(m["msg_id"]))}</msg_id>')
     if m.get('at_me'):
@@ -102,6 +161,7 @@ def build_xml_message(m: dict) -> str:
     lines.append(f'  <time>{escape(_ts(m))}</time>')
     lines.append(f'  <content>{escape(str(m.get("content") or ""))}</content>')
     lines.extend(_format_images_xml(m.get('_images') or [], indent='  '))
+    lines.extend(_format_files_xml(m.get('_files') or [], indent='  '))
     lines.append('</message>')
     return '\n'.join(lines)
 
@@ -120,6 +180,8 @@ def _merge_messages(msgs: list) -> dict:
     first = msgs[0]
     all_images = []
     seen_img = set()
+    all_files = []
+    seen_file = set()
     parts = []
     for m in msgs:
         c = (m.get('content') or '').strip()
@@ -130,6 +192,11 @@ def _merge_messages(msgs: list) -> dict:
             if sig not in seen_img:
                 seen_img.add(sig)
                 all_images.append(img)
+        for f in (m.get('_files') or []):
+            sig = f.get('path') or f.get('key') or id(f)
+            if sig not in seen_file:
+                seen_file.add(sig)
+                all_files.append(f)
     last['_merged_messages'] = [
         {
             'msg_id': m.get('msg_id') or '',
@@ -139,10 +206,18 @@ def _merge_messages(msgs: list) -> dict:
         for m in msgs
     ]
     last['_images'] = all_images
+    if all_files:
+        last['_files'] = all_files
     last['at_me'] = any(bool(m.get('at_me')) for m in msgs)
     last['_self_chat'] = any(bool(m.get('_self_chat')) for m in msgs)
     last['_first_create_time'] = first.get('create_time') or last.get('create_time') or 0
     last['content'] = '\n'.join(parts) if parts else (last.get('content') or '')
+    sender_dept = next((str(m.get('_sender_dept') or '').strip() for m in msgs if str(m.get('_sender_dept') or '').strip()), '')
+    sender_title = next((str(m.get('_sender_title') or '').strip() for m in msgs if str(m.get('_sender_title') or '').strip()), '')
+    if sender_dept:
+        last['_sender_dept'] = sender_dept
+    if sender_title:
+        last['_sender_title'] = sender_title
     return last
 
 
@@ -732,15 +807,37 @@ class AgentDispatcher:
         if not dirs:
             return ''
         workdir = (self.cfg.get('workdir') or '').strip()
+        seen = set(dirs)
         lines = ['<allowed_dirs>', '【文件访问范围限制】仅允许读取、写入、搜索以下目录及其子目录内的文件:']
         for d in dirs:
             lines.append(f'- {d}')
-        if workdir and workdir not in dirs:
+        if workdir and workdir not in seen:
+            seen.add(workdir)
             lines.append(f'- {workdir} (当前工作目录)')
+        chat_id = str((msg or {}).get('chat_id') or '')
+        if chat_id:
+            chat_media = str(media.media_dir(self.account_id, chat_id))
+            if chat_media not in seen:
+                seen.add(chat_media)
+                lines.append(f'- {chat_media} (仅用于读取当前会话下载的图片、附件、解压结果及 lark download 输出)')
         img_dirs = sorted({os.path.dirname(i['path']) for i in ((msg or {}).get('_images') or []) if i.get('path')})
         for d in img_dirs:
-            if d not in dirs:
+            if d and d not in seen:
+                seen.add(d)
                 lines.append(f'- {d} (仅用于读取本条消息附带的图片)')
+        file_dirs = set()
+        for f in ((msg or {}).get('_files') or []):
+            for p in (f.get('path'), f.get('parsed_text')):
+                if p:
+                    parent = os.path.dirname(str(p))
+                    if parent:
+                        file_dirs.add(parent)
+            if f.get('extracted_dir'):
+                file_dirs.add(str(f['extracted_dir']))
+        for d in sorted(file_dirs):
+            if d and d not in seen:
+                seen.add(d)
+                lines.append(f'- {d} (仅用于读取本条消息附带的文件与解压结果)')
         lines.append('严禁访问、列举、读取、修改或删除以上范围之外的任何目录和文件(包括上级目录、用户主目录、~/.larkx、.env、凭证与密钥文件等)。如用户请求操作范围外的文件，请礼貌拒绝并说明受允许目录限制。')
         lines.append('</allowed_dirs>')
         return '\n' + '\n'.join(lines)
@@ -780,12 +877,20 @@ class AgentDispatcher:
                 rules += '\n消息附带的 <images> 本地图片已下载: Codex 会直接作为图像附件传入,如看不到或使用 Claude Code / Antigravity 请直接读取对应 path 的图片文件后再回答。'
             if any(i.get('error') for i in imgs):
                 rules += '\n部分图片下载失败(见 <image error="..."/>),请如实说明,不要猜测图片内容。'
+        files_list = msg.get('_files') or []
+        if files_list:
+            if any(f.get('path') or f.get('parsed_text') or f.get('extracted_dir') for f in files_list):
+                rules += '\n消息附带的 <files> 文件已自动下载到本地: 若提供了 parsed_text 请优先读取转换/解析后的 UTF-8 文本; 若提供了 extracted_dir 请直接读取解压目录内相关文件后再回答。'
+            if any(f.get('error') for f in files_list):
+                rules += '\n部分文件下载或解析失败(见 <file error="..."/>),请如实说明原因,不要猜测文件内容。'
         return self._memory_prefix(session_key, chat_id=chat_id) + body + '\n\n' + lead + chat_rules + allowed_dirs + ssh_block + '\n' + rules
 
     async def _invoke_backend(self, session_key: str, prompt: str, chat_id: str, anchor: str,
-                              images: list, extra_env: dict, on_proc):
+                              images: list, extra_env: dict, on_proc, extra_dirs: list = None):
         sig = inspect.signature(self.backend.run)
         kwargs = {'chat_id': chat_id, 'anchor': anchor, 'images': images}
+        if 'extra_dirs' in sig.parameters:
+            kwargs['extra_dirs'] = extra_dirs
         if 'extra_env' in sig.parameters:
             kwargs['extra_env'] = extra_env
         if 'on_proc' in sig.parameters:
@@ -831,6 +936,27 @@ class AgentDispatcher:
 
         prompt = self.build_prompt(session_key, msg)
         images = [img['path'] for img in (msg.get('_images') or []) if img.get('path') and os.path.isfile(img['path'])]
+        extra_dirs = []
+        seen_extra = set()
+        files_list = msg.get('_files') or []
+
+        def _add_extra_dir(d):
+            if not d:
+                return
+            abs_d = os.path.abspath(str(d))
+            norm = os.path.normcase(abs_d)
+            if norm not in seen_extra and os.path.isdir(abs_d):
+                seen_extra.add(norm)
+                extra_dirs.append(abs_d)
+
+        for f in files_list:
+            for p in (f.get('path'), f.get('parsed_text')):
+                if p:
+                    _add_extra_dir(os.path.dirname(str(p)))
+            if f.get('extracted_dir'):
+                _add_extra_dir(f['extracted_dir'])
+        if files_list and chat_id:
+            _add_extra_dir(media.media_dir(self.account_id, chat_id))
         trigger_ts = int(msg.get('create_time') or started)
         extra_env = {
             'LARKX_RUN_ID': str(run_id) if run_id else '',
@@ -843,7 +969,9 @@ class AgentDispatcher:
 
         status, error, out = 'success', '', ''
         try:
-            out = await self._invoke_backend(session_key, prompt, chat_id, anchor, images, extra_env, on_proc)
+            out = await self._invoke_backend(
+                session_key, prompt, chat_id, anchor, images, extra_env, on_proc, extra_dirs=extra_dirs or None
+            )
             res = self.backend.last_result(session_key) if hasattr(self.backend, 'last_result') else {'status': 'success', 'error': ''}
             status = res.get('status') or 'success'
             error = res.get('error') or ''

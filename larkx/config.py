@@ -48,6 +48,9 @@ DEFAULTS = {
     "weekly_report_at": "",
     "report_send_self": True,
     "report_git_repos": [],
+    "file_auto_download": True,
+    "file_max_mb": 100,
+    "media_retention_days": 7,
     "triggers": {
         "prefix": "",
         "chat_types": [],
@@ -73,6 +76,7 @@ SETTING_KEYS = (
     "anti_loop_cooldown_seconds", "anti_loop_chat_max_replies", "anti_loop_ai_markers",
     "stuck_threshold_seconds",
     "daily_report_at", "weekly_report_day", "weekly_report_at", "report_send_self", "report_git_repos",
+    "file_auto_download", "file_max_mb", "media_retention_days",
     "triggers",
 )
 
@@ -121,7 +125,8 @@ def load_config(overrides: dict = None) -> dict:
         if v:
             cfg[key] = v
     for flag in ("mark_read", "reply_in_topic", "ack_reaction", "memory_enabled",
-                 "pre_reply_human_check", "anti_loop_enabled", "report_send_self"):
+                 "pre_reply_human_check", "anti_loop_enabled", "report_send_self",
+                 "file_auto_download"):
         if isinstance(cfg.get(flag), str):
             cfg[flag] = _as_bool(cfg[flag])
     for lkey in ("allowed_dirs", "anti_loop_ai_markers", "report_git_repos"):
@@ -146,7 +151,8 @@ def load_config(overrides: dict = None) -> dict:
             cfg[key] = v
     for ikey in ("agent_timeout", "coalesce_seconds", "coalesce_max_seconds", "takeover_pause_minutes",
                  "anti_loop_max_turns", "anti_loop_window_seconds", "anti_loop_cooldown_seconds",
-                 "anti_loop_chat_max_replies", "stuck_threshold_seconds", "weekly_report_day"):
+                 "anti_loop_chat_max_replies", "stuck_threshold_seconds", "weekly_report_day",
+                 "file_max_mb", "media_retention_days"):
         cfg[ikey] = _as_seconds(cfg.get(ikey))
     if cfg.get("takeover_mode") not in ("auto", "human_first", "assist"):
         cfg["takeover_mode"] = DEFAULTS["takeover_mode"]

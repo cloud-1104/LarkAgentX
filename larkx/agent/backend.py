@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -57,11 +58,29 @@ def _kill_tree(proc):
         pass
 
 
+def _collect_add_dirs(images: list = None, extra_dirs: list = None) -> list:
+    add_dirs = []
+    seen = set()
+    candidates = []
+    for p in (images or []):
+        if p:
+            candidates.append(os.path.dirname(os.path.abspath(p)))
+    for d in (extra_dirs or []):
+        if d:
+            candidates.append(os.path.abspath(d))
+    for d in candidates:
+        norm = os.path.normcase(d)
+        if d and norm not in seen:
+            seen.add(norm)
+            add_dirs += ['--add-dir', d]
+    return add_dirs
+
+
 class AgentBackend:
     name = 'base'
 
     async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
-                  extra_env: dict=None, on_proc=None) -> str:
+                  extra_dirs: list=None, extra_env: dict=None, on_proc=None) -> str:
         raise NotImplementedError
 
     def reset_session(self, session_key: str):
@@ -138,7 +157,7 @@ class CliBackend(AgentBackend):
     def format_input(self, prompt: str) -> bytes:
         return prompt.encode('utf-8')
 
-    def build_args(self, sess: dict, images: list=None) -> list:
+    def build_args(self, sess: dict, images: list=None, extra_dirs: list=None) -> list:
         raise NotImplementedError
 
     def parse(self, stdout: str, sess: dict) -> tuple:
@@ -149,7 +168,7 @@ class CliBackend(AgentBackend):
         return dict(self._last_results.get(session_key) or {'status': 'success', 'error': ''})
 
     async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
-                  extra_env: dict=None, on_proc=None) -> str:
+                  extra_dirs: list=None, extra_env: dict=None, on_proc=None) -> str:
         self._last_results[session_key] = {'status': 'running', 'error': ''}
         skey = self._key(session_key)
         sess = self._session(skey, chat_id, anchor)
@@ -166,7 +185,11 @@ class CliBackend(AgentBackend):
             self.log.error(err)
             return ''
         image_paths = [p for p in (images or []) if p and os.path.isfile(p)]
-        args = [exe] + self.build_args(sess, images=image_paths)
+        dir_paths = [os.path.abspath(d) for d in (extra_dirs or []) if d and os.path.isdir(d)]
+        if 'extra_dirs' in inspect.signature(self.build_args).parameters:
+            args = [exe] + self.build_args(sess, images=image_paths, extra_dirs=dir_paths)
+        else:
+            args = [exe] + self.build_args(sess, images=image_paths)
         preview = prompt.replace('\n', ' ')[:300]
         self.log.info(f'调 agent [{session_key}]: {" ".join(args)} << {preview}' + ('…' if len(prompt) > 300 else ''))
         # 告诉 agent 里调用的 lark 命令:这是 agent 发的(加署名、标记),在哪个会话里(定时任务记到这个会话)
@@ -256,15 +279,9 @@ class ClaudeCodeBackend(CliBackend):
         model = self.cfg.get('agent_model')
         return ['--model', model] if model else []
 
-    def build_args(self, sess: dict, images: list=None) -> list:
+    def build_args(self, sess: dict, images: list=None, extra_dirs: list=None) -> list:
         base = self.cmd_template.split()[1:] if self.cmd_template else CLAUDE_FLAGS
-        add_dirs = []
-        seen = set()
-        for p in (images or []):
-            d = os.path.dirname(os.path.abspath(p))
-            if d and d not in seen:
-                seen.add(d)
-                add_dirs += ['--add-dir', d]
+        add_dirs = _collect_add_dirs(images=images, extra_dirs=extra_dirs)
         return base + add_dirs + self.model_args() + (['--resume', sess['id']] if sess['started'] else ['--session-id', sess['id']])
 
     def parse(self, stdout: str, sess: dict) -> tuple:
@@ -289,7 +306,7 @@ class CodexBackend(CliBackend):
         model = self.cfg.get('agent_model')
         return ['-m', model] if model else []
 
-    def build_args(self, sess: dict, images: list=None) -> list:
+    def build_args(self, sess: dict, images: list=None, extra_dirs: list=None) -> list:
         # 放在 CODEX_FLAGS 之前,让后面的 --json 截断 -i 的变长参数解析,避免误吞 session_id 或 '-'
         img_args = []
         for p in (images or []):
@@ -345,14 +362,8 @@ class AgyBackend(CliBackend):
         }
         return (json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8')
 
-    def build_args(self, sess: dict, images: list=None) -> list:
-        add_dirs = []
-        seen = set()
-        for p in (images or []):
-            d = os.path.dirname(os.path.abspath(p))
-            if d and d not in seen:
-                seen.add(d)
-                add_dirs += ['--add-dir', d]
+    def build_args(self, sess: dict, images: list=None, extra_dirs: list=None) -> list:
+        add_dirs = _collect_add_dirs(images=images, extra_dirs=extra_dirs)
         resume = ['--conversation', sess['id']] if (sess['started'] and sess['id']) else []
         return AGY_FLAGS + add_dirs + self.model_args() + resume
 
@@ -465,7 +476,7 @@ class NullBackend(AgentBackend):
     name = 'none'
 
     async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
-                  extra_env: dict=None, on_proc=None) -> str:
+                  extra_dirs: list=None, extra_env: dict=None, on_proc=None) -> str:
         return ''
 
 
