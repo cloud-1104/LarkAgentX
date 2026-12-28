@@ -113,6 +113,8 @@ class Storage:
         if not chat:
             chat = Chat(chat_id=row.chat_id, chat_type=row.chat_type)
             s.add(chat)
+        if row.chat_type and not chat.chat_type:
+            chat.chat_type = row.chat_type
         if row.chat_name and (not chat.name):
             chat.name = row.chat_name
         if row.position and row.position > (chat.last_position or 0):
@@ -126,6 +128,8 @@ class Storage:
             if not chat:
                 chat = Chat(chat_id=str(chat_id), chat_type=chat_type)
                 s.add(chat)
+            if chat_type and not chat.chat_type:
+                chat.chat_type = chat_type
             chat.name = name
             s.commit()
         finally:

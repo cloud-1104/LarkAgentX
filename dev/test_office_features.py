@@ -28,6 +28,8 @@ from sqlalchemy import inspect as sa_inspect
 from larkx import accounts, cli, config, memory, reports
 from larkx.agent.antiloop import LoopGuard
 from larkx.agent.dispatcher import INSTRUCTIONS, AgentDispatcher
+from larkx.auth import LarkAuth
+from larkx.client import LarkClient
 from larkx.storage import Storage
 from larkx.storage.models import AgentRun
 from larkx.web import create_app, updater
@@ -1563,6 +1565,142 @@ class WebApiSmokeTests(IsolatedTestCase):
         self.assertEqual(client.post(f'/api/accounts/{acct_id}/sessions/interrupt', json={'session_key': 'c_api:'}).status_code, 200)
         self.assertEqual(client.post(f'/api/accounts/{acct_id}/antiloop/c_api/reset').status_code, 200)
         self.assertEqual(client.delete(f'/api/accounts/{acct_id}/memory/projects/{proj_id}').status_code, 200)
+
+
+# =====================================================================
+# 13. 主动发起私聊 / 自聊对象解析与会话列表自动回填
+# =====================================================================
+class P2PPeerResolutionTests(IsolatedTestCase):
+    def _make_stub_client(self, my_user_id: str = 'u_me') -> LarkClient:
+        c = LarkClient.__new__(LarkClient)
+        c.auth = argparse.Namespace(user_id=my_user_id)
+        c.log = MagicMock()
+        return c
+
+    def test_client_get_p2p_peer_normal_self_and_errors(self):
+        client = self._make_stub_client('u_me')
+
+        # 1) 普通私聊 key="u_peer:u_me" 与反转顺序 "u_me:u_peer2"
+        with patch.object(client, 'get_chat_info', return_value={'type': 1, 'key': 'u_peer:u_me', 'userCount': 2}), \
+             patch.object(client, 'get_user_name', return_value='林同事') as mock_name:
+            self.assertEqual(client.get_p2p_peer('c_p2p_1'), ('u_peer', '林同事'))
+            mock_name.assert_called_once_with('u_peer', 'c_p2p_1')
+
+        with patch.object(client, 'get_chat_info', return_value={'type': 1, 'key': 'u_me:u_peer2', 'userCount': 2}), \
+             patch.object(client, 'get_user_name', return_value='王同学') as mock_name2:
+            self.assertEqual(client.get_p2p_peer('c_p2p_2'), ('u_peer2', '王同学'))
+            mock_name2.assert_called_once_with('u_peer2', 'c_p2p_2')
+
+        # 2) 自聊会话 key="u_me:u_me" 自动追加「（自己）」且不重复追加
+        with patch.object(client, 'get_chat_info', return_value={'type': 1, 'key': 'u_me:u_me', 'userCount': 1}), \
+             patch.object(client, 'get_user_name', return_value='测试本人'):
+            self.assertEqual(client.get_p2p_peer('c_self'), ('u_me', '测试本人（自己）'))
+
+        with patch.object(client, 'get_chat_info', return_value={'type': 1, 'key': 'u_me:u_me', 'userCount': 1}), \
+             patch.object(client, 'get_user_name', return_value='测试本人（自己）'):
+            self.assertEqual(client.get_p2p_peer('c_self'), ('u_me', '测试本人（自己）'))
+
+        # 3) 查询失败或异常时返回 ('', '')
+        with patch.object(client, 'get_chat_info', return_value=None):
+            self.assertEqual(client.get_p2p_peer('c_missing'), ('', ''))
+
+        with patch.object(client, 'get_chat_info', side_effect=RuntimeError('offline')):
+            self.assertEqual(client.get_p2p_peer('c_err'), ('', ''))
+
+    def test_manager_chats_backfills_unnamed_outgoing_p2p_and_caches(self):
+        mgr = Manager()
+        self._managers.append(mgr)
+        app = create_app(token='', autostart=False, manager=mgr)
+        http = _AsgiClient(app)
+
+        acc = mgr.create('私聊测试号', 'feishu')
+        acct_id = acc['id']
+        auth = LarkAuth(acct_id)
+        auth.user_id = 'u_me'
+        auth.save()
+
+        st = mgr.storage(acct_id)
+        st.save_message(
+            {
+                'msg_id': 'm_out_first',
+                'chat_id': 'c_p2p_out',
+                'chat_type': 1,
+                'from_id': 'u_me',
+                'content': '你好，发一条主动私聊测试消息',
+                'create_time': int(time.time()) - 30,
+                'position': 1,
+            },
+            sender_name='测试本人',
+            chat_name='',
+            direction='out',
+        )
+        # 回填前本地确实既无会话名也无 peer_id
+        self.assertEqual(st.get_chat_name('c_p2p_out'), '')
+        before = st.chat_summaries(me='u_me')
+        self.assertEqual(before[0]['peer_id'], '')
+
+        fake_client = MagicMock()
+        fake_client.get_p2p_peer = MagicMock(return_value=('u_peer_01', '陈测试'))
+
+        with patch.object(mgr, 'api_client', return_value=fake_client):
+            # 首次通过异步路由 GET /api/accounts/{id}/chats 自动回填
+            r1 = http.get(f'/api/accounts/{acct_id}/chats')
+            self.assertEqual(r1.status_code, 200, r1.text)
+            rows1 = r1.json()
+            self.assertEqual(len(rows1), 1)
+            item = rows1[0]
+            self.assertEqual(item['chat_id'], 'c_p2p_out')
+            self.assertEqual(item['name'], '陈测试')
+            self.assertEqual(item['peer_id'], 'u_peer_01')
+            self.assertEqual(item['avatar'], f'/api/accounts/{acct_id}/avatars/user/u_peer_01')
+            # SQLite chats.name 应已持久化
+            self.assertEqual(st.get_chat_name('c_p2p_out'), '陈测试')
+            self.assertEqual(fake_client.get_p2p_peer.call_count, 1)
+
+            # 第二次轮询应命中 _p2p_peers 缓存，不再重复调用接口
+            rows2 = mgr.chats(acct_id)
+            self.assertEqual(rows2[0]['name'], '陈测试')
+            self.assertEqual(rows2[0]['peer_id'], 'u_peer_01')
+            self.assertEqual(rows2[0]['avatar'], f'/api/accounts/{acct_id}/avatars/user/u_peer_01')
+            self.assertEqual(fake_client.get_p2p_peer.call_count, 1)
+
+    def test_manager_chats_p2p_failure_graceful_and_cooldown(self):
+        mgr = Manager()
+        self._managers.append(mgr)
+        acc = mgr.create('离线私聊测试号', 'feishu')
+        acct_id = acc['id']
+        auth = LarkAuth(acct_id)
+        auth.user_id = 'u_me'
+        auth.save()
+
+        st = mgr.storage(acct_id)
+        st.save_message(
+            {
+                'msg_id': 'm_out_off',
+                'chat_id': 'c_p2p_offline',
+                'chat_type': 1,
+                'from_id': 'u_me',
+                'content': '离线状态下发出的私聊',
+                'create_time': int(time.time()) - 10,
+                'position': 1,
+            },
+            sender_name='测试本人',
+            chat_name='',
+            direction='out',
+        )
+
+        with patch.object(mgr, 'api_client', side_effect=RuntimeError('unauthenticated')) as mock_api:
+            rows1 = mgr.chats(acct_id)
+            self.assertEqual(len(rows1), 1)
+            self.assertEqual(rows1[0]['name'], '')
+            self.assertEqual(rows1[0]['peer_id'], '')
+            self.assertEqual(rows1[0]['avatar'], f'/api/accounts/{acct_id}/avatars/chat/c_p2p_offline')
+            self.assertEqual(mock_api.call_count, 1)
+
+            # 冷却期内再次轮询不重复打接口
+            rows2 = mgr.chats(acct_id)
+            self.assertEqual(len(rows2), 1)
+            self.assertEqual(mock_api.call_count, 1)
 
 
 if __name__ == '__main__':

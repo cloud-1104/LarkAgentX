@@ -225,9 +225,15 @@ class Listener:
                     if resolved_chat:
                         name_cache[chat_id] = resolved_chat
                         st.update_chat_name(chat_id, resolved_chat, chat_type)
-                elif chat_type == 1 and not is_own and sender_name:
-                    name_cache[chat_id] = sender_name
-                    st.update_chat_name(chat_id, sender_name, chat_type)
+                elif chat_type == 1:
+                    if not is_own and sender_name:
+                        name_cache[chat_id] = sender_name
+                        st.update_chat_name(chat_id, sender_name, chat_type)
+                    else:
+                        _, peer_name = await asyncio.to_thread(client.get_p2p_peer, chat_id)
+                        if peer_name:
+                            name_cache[chat_id] = peer_name
+                            st.update_chat_name(chat_id, peer_name, chat_type)
             chat_name = name_cache.get(chat_id) or ''
             typed_in_self_chat = False
             if is_own and chat_type == 1 and self.dispatcher and (cfg.get('triggers') or {}).get('self_chat_enabled'):

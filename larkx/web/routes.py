@@ -134,7 +134,7 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
 
     @r.get('/accounts/{account_id}/chats')
     async def chats(account_id: str):
-        return mgr.chats(account_id)
+        return await asyncio.to_thread(mgr.chats, account_id)
 
     @r.get('/accounts/{account_id}/chats/{chat_id}/topics')
     async def topics(account_id: str, chat_id: str):

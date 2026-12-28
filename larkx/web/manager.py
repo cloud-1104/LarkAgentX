@@ -168,6 +168,7 @@ class Manager:
     CLIENT_RETRY = 60       # 登录失效时,多久才再试着建一次客户端(头像请求是成批来的)
     AVATAR_RETRY = 600      # 取不到的头像多久才再试一次
     PROFILE_RETRY = 600
+    P2P_PEER_RETRY = 300    # 私聊对象查不到时的重试冷却时间
 
     def __init__(self):
         self.listeners = {}
@@ -179,6 +180,8 @@ class Manager:
         self._client_lock = threading.Lock()
         self._client_fail = {}
         self._avatar_miss = {}
+        self._p2p_peers = {}
+        self._p2p_fail = {}
         self._profile_tried = {}
         self._runtime_cache = {}
         self._models_cache = {}
@@ -295,6 +298,8 @@ class Manager:
         self._profile_tried.pop(account_id, None)
         for key in [k for k in self._avatar_miss if k[0] == account_id]:
             self._avatar_miss.pop(key, None)
+        for key in [k for k in self._p2p_fail if k[0] == account_id]:
+            self._p2p_fail.pop(key, None)
         if resume and self._loop:
             asyncio.run_coroutine_threadsafe(self._resume(account_id), self._loop)
 
@@ -317,6 +322,10 @@ class Manager:
         if st:
             st.close()
         self.clients.pop(account_id, None)
+        for key in [k for k in self._p2p_peers if k[0] == account_id]:
+            self._p2p_peers.pop(key, None)
+        for key in [k for k in self._p2p_fail if k[0] == account_id]:
+            self._p2p_fail.pop(key, None)
         accounts.delete(account_id)
         self.logs.drop(account_id)
 
@@ -1175,6 +1184,35 @@ class Manager:
         exclude = [str(c) for c in triggers.get('exclude_chats') or []]
         return chat_id not in exclude and (not include or chat_id in include)
 
+    def _resolve_p2p_peer(self, account_id: str, chat_id: str) -> tuple:
+        """解析并缓存私聊会话的 (peer_id, peer_name)；失败时按冷却时间退避，不影响离线/未登录账号。"""
+        key = (account_id, str(chat_id))
+        cached = self._p2p_peers.get(key)
+        if cached and cached[0] and cached[1]:
+            return cached
+        now = time.time()
+        if now < self._p2p_fail.get(key, 0):
+            return cached or ('', '')
+        try:
+            client = self.api_client(account_id)
+            peer_id, peer_name = client.get_p2p_peer(chat_id)
+        except Exception as e:
+            logger.bind(account=account_id).debug(f'补查私聊对象失败(稍后重试): {e}')
+            self._p2p_fail[key] = now + self.P2P_PEER_RETRY
+            return cached or ('', '')
+        peer_id = str(peer_id or '').strip()
+        peer_name = str(peer_name or '').strip()
+        if peer_id or peer_name:
+            merged = (peer_id or (cached[0] if cached else ''), peer_name or (cached[1] if cached else ''))
+            self._p2p_peers[key] = merged
+            if merged[0] and merged[1]:
+                self._p2p_fail.pop(key, None)
+            else:
+                self._p2p_fail[key] = now + self.P2P_PEER_RETRY
+            return merged
+        self._p2p_fail[key] = now + self.P2P_PEER_RETRY
+        return cached or ('', '')
+
     def chats(self, account_id: str) -> list:
         account_id = self.require(account_id)
         me = LarkAuth(account_id).user_id
@@ -1192,6 +1230,13 @@ class Manager:
         out = st.chat_summaries(me=me)
         for c in out:
             cid = c['chat_id']
+            if c['chat_type'] == 1 and (not c['name'] or not c['peer_id']):
+                peer_id, peer_name = self._resolve_p2p_peer(account_id, cid)
+                if peer_id and not c['peer_id']:
+                    c['peer_id'] = peer_id
+                if peer_name and not c['name']:
+                    c['name'] = peer_name
+                    st.update_chat_name(cid, peer_name, 1)
             kind, ident = ('user', c['peer_id']) if c['chat_type'] == 1 and c['peer_id'] else ('chat', cid)
             c['avatar'] = f'/api/accounts/{account_id}/avatars/{kind}/{ident}'
             c['agent_enabled'] = self._agent_enabled(triggers, cid)

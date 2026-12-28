@@ -403,6 +403,43 @@ class LarkClient:
             self._self_chats[chat_id] = decoders.is_self_chat(info)
         return self._self_chats[chat_id]
 
+    def get_p2p_peer(self, chat_id: str) -> tuple:
+        """查询私聊对象的 (peer_id, peer_name)。主动发第一条私聊或自聊时，本地消息里没有对方发言记录，
+        需通过会话 key（"uidA:uidB"）确定对方 user_id 再查昵称。失败时返回 ('', '')。"""
+        chat_id = str(chat_id)
+        try:
+            info = self.get_chat_info(chat_id)
+        except Exception as e:
+            self.log.debug(f'查询私聊会话信息失败: {e}')
+            return ('', '')
+        if not info:
+            return ('', '')
+        me = str(self.auth.user_id or '')
+        key = str(info.get('key') or '')
+        parts = [p.strip() for p in key.split(':') if p.strip()]
+        is_self = decoders.is_self_chat(info)
+        peer_id = ''
+        if parts:
+            others = [p for p in parts if p != me]
+            if others:
+                peer_id = others[0]
+            else:
+                peer_id = parts[0]
+                if me and parts[0] == me:
+                    is_self = True
+        elif is_self and me:
+            peer_id = me
+        if not peer_id:
+            return ('', '')
+        try:
+            peer_name = (self.get_user_name(peer_id, chat_id) or '').strip()
+        except Exception as e:
+            self.log.debug(f'查询私聊对象昵称失败: {e}')
+            peer_name = ''
+        if is_self and peer_name and not peer_name.endswith('（自己）') and not peer_name.endswith('(自己)'):
+            peer_name = f'{peer_name}（自己）'
+        return (peer_id, peer_name)
+
     def pull_history(self, chat_id: str, positions, save_storage=None):
         resp = self.api('messages.PullMessagesByPositionsRequest', {'chatId': str(chat_id), 'positions': [int(p) for p in positions]})
         messages = (resp or {}).get('messages') or {}
