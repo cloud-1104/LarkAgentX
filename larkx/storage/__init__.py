@@ -8,7 +8,7 @@ from ..config import load_config
 from .models import (
     AgentRun, AgentSent, AgentSession, Base, Chat, ChatPrompt, ChatTakeover,
     DailyBriefing, Message, MissedDismissal, PendingMessage, ReplyDraft,
-    SendFailure, Task, TaskRun, TodoItem, WorkReport,
+    SendFailure, SshApproval, SshAuditLog, Task, TaskRun, TodoItem, WorkReport,
 )
 
 
@@ -1235,5 +1235,138 @@ class Storage:
                     break
             out.sort(key=lambda x: x['time'], reverse=True)
             return out[:limit]
+        finally:
+            s.close()
+
+    # ---- SSH 变更命令审批队列 ----
+    def ssh_approval_add(self, server_id: str, server_name: str, command: str,
+                         risk: str = 'medium', reason: str = '', chat_id: str = '',
+                         chat_name: str = '', sender: str = '') -> SshApproval:
+        now = int(time.time())
+        s = self.Session()
+        try:
+            if chat_id and not chat_name:
+                chat = s.get(Chat, str(chat_id))
+                if chat:
+                    chat_name = chat.name or ''
+            row = SshApproval(
+                server_id=str(server_id or '')[:48],
+                server_name=str(server_name or '')[:128],
+                chat_id=str(chat_id or '')[:32],
+                chat_name=str(chat_name or '')[:256],
+                sender=str(sender or '')[:256],
+                command=(command or '')[:4000],
+                risk=str(risk or 'medium')[:16],
+                reason=(reason or '')[:1000],
+                status='pending',
+                exit_code=0,
+                output_preview='',
+                error='',
+                created_at=now,
+                decided_at=0,
+            )
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return row
+        finally:
+            s.close()
+
+    def ssh_approval_get(self, approval_id: int):
+        s = self.Session()
+        try:
+            return s.get(SshApproval, int(approval_id))
+        finally:
+            s.close()
+
+    def ssh_approval_list(self, status: str = None, server_id: str = None, limit: int = 50) -> list:
+        s = self.Session()
+        try:
+            q = s.query(SshApproval)
+            if status and status != 'all':
+                q = q.filter(SshApproval.status == status)
+            if server_id:
+                q = q.filter(SshApproval.server_id == str(server_id))
+            return q.order_by(desc(SshApproval.created_at), desc(SshApproval.id)).limit(limit).all()
+        finally:
+            s.close()
+
+    def ssh_approval_update(self, approval_id: int, status: str = None, exit_code: int = None,
+                            output_preview: str = None, error: str = None, decided_at: int = None):
+        s = self.Session()
+        try:
+            row = s.get(SshApproval, int(approval_id))
+            if not row:
+                return None
+            if status is not None:
+                row.status = str(status)[:16]
+                if status in ('approved', 'rejected', 'failed') and decided_at is None:
+                    row.decided_at = int(time.time())
+            if decided_at is not None:
+                row.decided_at = int(decided_at)
+            if exit_code is not None:
+                row.exit_code = int(exit_code)
+            if output_preview is not None:
+                row.output_preview = str(output_preview)[:4000]
+            if error is not None:
+                row.error = str(error)[:1000]
+            s.commit()
+            s.refresh(row)
+            return row
+        finally:
+            s.close()
+
+    def ssh_approval_pending_count(self) -> int:
+        s = self.Session()
+        try:
+            return int(s.query(func.count(SshApproval.id)).filter(SshApproval.status == 'pending').scalar() or 0)
+        finally:
+            s.close()
+
+    # ---- SSH 审计日志 ----
+    def ssh_audit_add(self, server_id: str, server_name: str, command: str, decision: str,
+                      risk: str = 'low', reason: str = '', chat_id: str = '', chat_name: str = '',
+                      sender: str = '', source: str = 'agent', exit_code: int = 0,
+                      duration_ms: int = 0, output_preview: str = '', error: str = '') -> SshAuditLog:
+        now = int(time.time())
+        s = self.Session()
+        try:
+            if chat_id and not chat_name:
+                chat = s.get(Chat, str(chat_id))
+                if chat:
+                    chat_name = chat.name or ''
+            row = SshAuditLog(
+                server_id=str(server_id or '')[:48],
+                server_name=str(server_name or '')[:128],
+                chat_id=str(chat_id or '')[:32],
+                chat_name=str(chat_name or '')[:256],
+                sender=str(sender or '')[:256],
+                source=str(source or 'agent')[:16],
+                command=(command or '')[:4000],
+                decision=str(decision or '')[:24],
+                risk=str(risk or 'low')[:16],
+                reason=(reason or '')[:1000],
+                exit_code=int(exit_code or 0),
+                duration_ms=max(0, int(duration_ms or 0)),
+                output_preview=(output_preview or '')[:4000],
+                error=(error or '')[:1000],
+                created_at=now,
+            )
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return row
+        finally:
+            s.close()
+
+    def ssh_audit_list(self, server_id: str = None, decision: str = None, limit: int = 50) -> list:
+        s = self.Session()
+        try:
+            q = s.query(SshAuditLog)
+            if server_id:
+                q = q.filter(SshAuditLog.server_id == str(server_id))
+            if decision and decision != 'all':
+                q = q.filter(SshAuditLog.decision == decision)
+            return q.order_by(desc(SshAuditLog.created_at), desc(SshAuditLog.id)).limit(limit).all()
         finally:
             s.close()

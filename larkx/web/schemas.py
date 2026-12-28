@@ -10,6 +10,8 @@ TakeoverMode = Literal['auto', 'human_first', 'assist']
 TodoRole = Literal['assigned_to_me', 'my_commitment', 'follow_up']
 TodoPriority = Literal['high', 'medium', 'low']
 TodoStatus = Literal['pending_confirm', 'open', 'snoozed', 'done', 'ignored']
+SshAuthType = Literal['password', 'key_file', 'key_text']
+SshMode = Literal['readonly', 'confirm_write']
 
 
 class AccountCreate(BaseModel):
@@ -187,6 +189,39 @@ class ReportUpdateIn(BaseModel):
 class ReportSendIn(BaseModel):
     chat_id: str = Field(..., min_length=1, max_length=64)
     content: Optional[str] = Field(None, max_length=50000)
+
+
+class SshServerIn(BaseModel):
+    id: Optional[str] = Field(None, max_length=40, pattern=r'^[A-Za-z0-9_-]{1,40}$')
+    name: str = Field(..., min_length=1, max_length=60)
+    host: str = Field(..., min_length=1, max_length=255)
+    port: int = Field(22, ge=1, le=65535)
+    username: str = Field('root', min_length=1, max_length=64)
+    auth_type: SshAuthType = 'password'
+    password: Optional[str] = Field(None, max_length=1000)
+    key_path: str = Field('', max_length=500)
+    private_key: Optional[str] = Field(None, max_length=20000)
+    passphrase: Optional[str] = Field(None, max_length=1000)
+    description: str = Field('', max_length=500)
+    mode: SshMode = 'readonly'
+    enabled: bool = True
+    allow_external: bool = False
+    allowed_chats: List[str] = Field(default_factory=list, max_length=200)
+    extra_blocked: List[str] = Field(default_factory=list, max_length=100)
+    extra_allowed: List[str] = Field(default_factory=list, max_length=50)
+    timeout_sec: int = Field(20, ge=5, le=60)
+
+
+class SshExecIn(BaseModel):
+    command: str = Field(..., min_length=1, max_length=2000)
+    bypass_approval: bool = False
+
+
+class SshGuardCheckIn(BaseModel):
+    command: str = Field(..., min_length=1, max_length=2000)
+    mode: SshMode = 'readonly'
+    extra_blocked: List[str] = Field(default_factory=list, max_length=100)
+    extra_allowed: List[str] = Field(default_factory=list, max_length=50)
 
 
 class LoginIn(BaseModel):

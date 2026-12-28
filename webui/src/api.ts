@@ -163,6 +163,95 @@ export interface DailyBriefing {
   created_at: number
 }
 
+export interface SshServer {
+  id: string
+  name: string
+  host: string
+  port: number
+  username: string
+  auth_type: 'password' | 'key_file' | 'key_text'
+  key_path: string
+  has_password: boolean
+  has_private_key: boolean
+  has_passphrase: boolean
+  description: string
+  mode: 'readonly' | 'confirm_write'
+  enabled: boolean
+  allow_external: boolean
+  allowed_chats: string[]
+  extra_blocked: string[]
+  extra_allowed: string[]
+  timeout_sec: number
+  created_at: number
+  updated_at: number
+}
+
+export interface SshGuardDecision {
+  action: 'allow' | 'require_approval' | 'deny'
+  risk: 'low' | 'medium' | 'high' | 'critical'
+  reason: string
+  matched: string
+}
+
+export interface SshTestResult {
+  ok: boolean
+  latency_ms: number
+  hostname: string
+  uname: string
+  error: string
+}
+
+export interface SshExecResult {
+  ok: boolean
+  decision: string
+  exit_code: number
+  stdout: string
+  stderr: string
+  duration_ms: number
+  truncated: boolean
+  risk: string
+  reason: string
+  approval_id?: number
+  error: string
+}
+
+export interface SshApproval {
+  id: number
+  server_id: string
+  server_name: string
+  chat_id: string
+  chat_name: string
+  sender: string
+  command: string
+  risk: string
+  reason: string
+  status: 'pending' | 'approved' | 'rejected' | 'failed'
+  exit_code: number
+  output_preview: string
+  error: string
+  created_at: number
+  decided_at: number
+}
+
+export interface SshAuditLog {
+  id: number
+  server_id: string
+  server_name: string
+  chat_id: string
+  chat_name: string
+  sender: string
+  source: string
+  command: string
+  decision: string
+  risk: string
+  reason: string
+  exit_code: number
+  duration_ms: number
+  output_preview: string
+  error: string
+  created_at: number
+}
+
 export interface OverviewMetrics {
   pending_count: number
   coalescing_count: number
@@ -176,6 +265,7 @@ export interface OverviewMetrics {
   todo_open: number
   todo_pending: number
   todo_overdue: number
+  ssh_pending_approvals?: number
 }
 
 export interface Overview {
@@ -196,6 +286,7 @@ export interface Overview {
   send_failures?: SendFailure[]
   missed?: MissedMessage[]
   drafts?: ReplyDraft[]
+  ssh_approvals?: SshApproval[]
   latest_briefing?: DailyBriefing | null
   takeovers?: TakeoverInfo[]
 }

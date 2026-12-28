@@ -13,6 +13,7 @@ import { Logs } from './Logs'
 import { MemoryPage } from './Memory'
 import { Overview } from './Overview'
 import { ReportsPage } from './Reports'
+import { ServersPage } from './Servers'
 import { SettingsPage } from './Settings'
 import { TodosPage } from './Todos'
 
@@ -21,6 +22,7 @@ const TABS = [
   { id: 'chats', label: '聊天记录' },
   { id: 'todos', label: '待办' },
   { id: 'reports', label: '日报' },
+  { id: 'servers', label: '服务器' },
   { id: 'memory', label: '记忆' },
   { id: 'settings', label: '设置' },
   { id: 'logs', label: '日志' },
@@ -234,6 +236,7 @@ function Shell({ path }: { path: string }) {
     if (route.tab === 'chats') page = <Chats key={account.id} account={account} chatId={route.chat} />
     else if (route.tab === 'todos') page = <TodosPage key={account.id} account={account} />
     else if (route.tab === 'reports') page = <ReportsPage key={account.id} account={account} />
+    else if (route.tab === 'servers') page = <ServersPage key={account.id} account={account} />
     else if (route.tab === 'settings') page = <SettingsPage key={account.id} account={account} />
     else if (route.tab === 'memory') page = <MemoryPage key={account.id} account={account} />
     else if (route.tab === 'logs') page = <Logs key={account.id} account={account} />
@@ -256,7 +259,7 @@ function Shell({ path }: { path: string }) {
             <AccountMenu currentId={route.id} tab={route.tab} onAdd={() => setAdding(true)} />
           </>
         )}
-        <div className="absolute left-1/2 hidden -translate-x-1/2 min-[1060px]:block">{nav}</div>
+        <div className="absolute left-1/2 hidden -translate-x-1/2 min-[1140px]:block">{nav}</div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {(meta?.app_version || meta?.version) && (
             <button
@@ -292,7 +295,7 @@ function Shell({ path }: { path: string }) {
           <ThemeToggle />
         </div>
       </header>
-      {account && <div className={cn('scrollbar-none shrink-0 overflow-x-auto px-3 pb-2 min-[1060px]:hidden')}>{nav}</div>}
+      {account && <div className={cn('scrollbar-none shrink-0 overflow-x-auto px-3 pb-2 min-[1140px]:hidden')}>{nav}</div>}
       <main className="relative mx-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-lg bg-bg shadow-raised">{page}</main>
       <Dialog open={adding} onClose={() => setAdding(false)} title="添加账号">
         {adding && <LoginPanel onDone={finishAdd} />}

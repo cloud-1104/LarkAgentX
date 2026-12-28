@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
+  Check,
   Clock,
   FileText,
   History,
@@ -11,10 +12,12 @@ import {
   Play,
   RotateCw,
   Send,
+  Server,
   ShieldAlert,
   Sparkles,
   Square,
   StopCircle,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react'
@@ -23,6 +26,8 @@ import {
   type Account,
   type Overview as OverviewData,
   type ReplyDraft,
+  type SshApproval,
+  type SshExecResult,
   type Task,
   type TaskRun,
   api,
@@ -119,6 +124,14 @@ function importanceTone(level: string): string {
   if (l === 'high' || l === 'urgent' || l === 'p0' || l === '高' || l === '重要') return 'bg-danger-soft text-danger'
   if (l === 'medium' || l === 'p1' || l === '中') return 'bg-warning-soft text-warning'
   return 'bg-accent-soft text-accent'
+}
+
+function sshRiskBadge(risk: string): { label: string; cls: string } {
+  const r = (risk || '').toLowerCase()
+  if (r === 'critical') return { label: '极高危', cls: 'bg-danger-soft text-danger' }
+  if (r === 'high') return { label: '高风险', cls: 'bg-danger-soft text-danger' }
+  if (r === 'medium') return { label: '中风险', cls: 'bg-warning-soft text-warning' }
+  return { label: '低风险', cls: 'bg-fill-2 text-fg-2' }
 }
 
 /**
@@ -407,6 +420,7 @@ export function Overview({ account: a }: { account: Account }) {
   const loopBlocks = live?.loop_blocks ?? []
   const takeovers = data?.takeovers ?? []
   const drafts = data?.drafts ?? []
+  const sshApprovals = data?.ssh_approvals ?? []
   const sendFailures = data?.send_failures ?? []
   const missed = data?.missed ?? []
   const briefing = data?.latest_briefing ?? null
@@ -520,13 +534,43 @@ export function Overview({ account: a }: { account: Account }) {
       }),
     )
 
+  const approveSsh = (item: SshApproval) =>
+    attempt(() =>
+      withBusy(`ssh:${item.id}`, async () => {
+        const res = await api<{ ok: boolean; approval?: SshApproval; result?: SshExecResult }>(
+          'POST',
+          `/accounts/${enc(a.id)}/ssh/approvals/${item.id}/approve`,
+        )
+        const r = res.result
+        const code = r?.exit_code ?? res.approval?.exit_code
+        const rawOut = r?.stdout || r?.stderr || r?.error || res.approval?.output_preview || res.approval?.error || ''
+        const snippet = rawOut.replace(/\s+/g, ' ').trim().slice(0, 80)
+        if (res.ok) {
+          toast(`SSH 命令已执行 (退出码 ${code ?? 0})${snippet ? `：${snippet}` : ''}`)
+        } else {
+          toast(`SSH 命令执行失败 (退出码 ${code ?? -1})${snippet ? `：${snippet}` : ''}`, true)
+        }
+        await load()
+      }),
+    )
+
+  const rejectSsh = (item: SshApproval) =>
+    attempt(() =>
+      withBusy(`ssh:${item.id}`, async () => {
+        await api('POST', `/accounts/${enc(a.id)}/ssh/approvals/${item.id}/reject`)
+        toast('已拒绝该 SSH 命令请求')
+        await load()
+      }),
+    )
+
   const running = isActive(a.state)
   const base = `/a/${enc(a.id)}`
   const m = data?.metrics
   const pendingCount = m?.pending_count ?? 0
   const coalescingCount = m?.coalescing_count ?? live?.coalescing ?? 0
   const draftCount = m?.draft_count ?? drafts.length
-  const pendingTotal = pendingCount + coalescingCount + draftCount
+  const sshPendingCount = m?.ssh_pending_approvals ?? sshApprovals.length
+  const pendingTotal = pendingCount + coalescingCount + draftCount + sshPendingCount
   const failCount = m?.send_failures_7d ?? sendFailures.length
   const missedCount = m?.missed_count ?? missed.length
 
@@ -541,6 +585,7 @@ export function Overview({ account: a }: { account: Account }) {
   const showLiveCard = running || activeRuns.length > 0 || loopBlocks.length > 0 || takeovers.length > 0
   const hasTodoSummary = Boolean(m && (m.todo_open > 0 || m.todo_pending > 0 || m.todo_overdue > 0))
   const hasGuardSummary = Boolean(m && (m.skipped_human_7d > 0 || m.skipped_loop_7d > 0))
+  const hasKpiFooter = hasTodoSummary || hasGuardSummary || sshPendingCount > 0
 
   return (
     <div className="page-scroll h-full">
@@ -615,7 +660,16 @@ export function Overview({ account: a }: { account: Account }) {
                 </div>
                 <div className="text-caption text-fg-3">待处理</div>
                 <div className="tabular mt-0.5 truncate text-micro text-fg-4">
-                  {pendingTotal > 0 ? `排队 ${pendingCount} · 合并 ${coalescingCount} · 草稿 ${draftCount}` : '排队+合并+草稿'}
+                  {pendingTotal > 0
+                    ? [
+                        pendingCount > 0 && `排队 ${pendingCount}`,
+                        coalescingCount > 0 && `合并 ${coalescingCount}`,
+                        draftCount > 0 && `草稿 ${draftCount}`,
+                        sshPendingCount > 0 && `SSH审批 ${sshPendingCount}`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : '排队+合并+草稿+审批'}
                 </div>
               </div>
               <div className="px-4 py-3.5">
@@ -640,8 +694,19 @@ export function Overview({ account: a }: { account: Account }) {
                 <div className="mt-0.5 text-micro text-fg-4">{missedCount > 0 ? '建议检查会话' : '暂无异常'}</div>
               </div>
             </div>
-            {(hasTodoSummary || hasGuardSummary) && (
+            {hasKpiFooter && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line-1 bg-fill-1 px-4 py-2 text-caption text-fg-3">
+                {sshPendingCount > 0 && (
+                  <Link
+                    to={`${base}/servers`}
+                    className="inline-flex items-center gap-1.5 text-warning no-underline hover:underline"
+                  >
+                    <Terminal className="size-3.5" />
+                    <span className="tabular rounded-full bg-warning-soft px-2 py-0.5 text-micro font-medium text-warning">
+                      SSH 待审批 {sshPendingCount}
+                    </span>
+                  </Link>
+                )}
                 {hasTodoSummary && m && (
                   <Link to={`${base}/todos`} className="inline-flex items-center gap-2 text-fg-2 no-underline hover:text-fg-1">
                     <span>待办：</span>
@@ -798,6 +863,79 @@ export function Overview({ account: a }: { account: Account }) {
                 </ul>
               </div>
             )}
+          </Card>
+        )}
+
+        {/* SSH 变更命令待审批 */}
+        {sshApprovals.length > 0 && (
+          <Card className="overflow-hidden ring-1 ring-warning/35 ring-inset">
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-warning-soft/40 px-5 pt-4 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="size-4 text-warning" />
+                <h2 className="text-body font-medium text-fg-1">SSH 变更命令待审批</h2>
+                <span className="tabular rounded-full bg-warning-soft px-2 py-0.5 text-micro font-medium text-warning">
+                  {sshApprovals.length}
+                </span>
+              </div>
+              <Link
+                to={`${base}/servers`}
+                className="inline-flex items-center gap-1 text-small text-fg-2 no-underline hover:text-fg-1"
+              >
+                服务器管理 <ArrowRight className="size-3.5" />
+              </Link>
+            </div>
+            <ul className="divide-y divide-line-1 border-t border-line-1">
+              {sshApprovals.map((item) => {
+                const isBusy = Boolean(busyKey[`ssh:${item.id}`])
+                const risk = sshRiskBadge(item.risk)
+                return (
+                  <li key={item.id} className="flex flex-col gap-2.5 px-5 py-3.5">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+                      <span className="inline-flex items-center gap-1 text-small font-medium text-fg-1">
+                        <Server className="size-3.5 text-fg-3" />
+                        {item.server_name || item.server_id}
+                      </span>
+                      <Tag className="font-mono">{item.server_id}</Tag>
+                      <span className={cn('inline-flex h-5 items-center rounded-full px-2 text-micro font-medium', risk.cls)}>
+                        {risk.label}
+                      </span>
+                      {(item.chat_name || item.chat_id) && (
+                        item.chat_id ? (
+                          <Link
+                            to={`${base}/chats/${enc(item.chat_id)}`}
+                            className="text-fg-2 no-underline hover:text-accent"
+                          >
+                            来自 {item.chat_name || item.chat_id}
+                          </Link>
+                        ) : (
+                          <span className="text-fg-2">来自 {item.chat_name}</span>
+                        )
+                      )}
+                      {item.sender && <span className="text-fg-3">· {item.sender}</span>}
+                      <span className="tabular ml-auto text-fg-4">{fmtTime(item.created_at)}</span>
+                    </div>
+                    <pre className="overflow-x-auto rounded-sm bg-terminal px-3.5 py-2.5 font-mono text-caption text-terminal-fg">
+                      <code>$ {item.command}</code>
+                    </pre>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 text-caption text-warning">
+                        拦截原因：{item.reason || '检测到非只读变更命令，需人工确认'}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button size="sm" variant="ghost" disabled={isBusy} onClick={() => void rejectSsh(item)}>
+                          <X />
+                          拒绝
+                        </Button>
+                        <Button size="sm" variant="primary" disabled={isBusy} onClick={() => void approveSsh(item)}>
+                          {isBusy ? <Loader2 className="spin" /> : <Check />}
+                          批准并执行
+                        </Button>
+                      </div>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
           </Card>
         )}
 

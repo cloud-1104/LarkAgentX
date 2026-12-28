@@ -7,7 +7,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 from loguru import logger
 
-from .. import accounts, memory, reports
+from .. import accounts, memory, reports, ssh
 from .antiloop import LoopGuard
 
 INSTRUCTIONS = (
@@ -140,6 +140,7 @@ def _merge_messages(msgs: list) -> dict:
     ]
     last['_images'] = all_images
     last['at_me'] = any(bool(m.get('at_me')) for m in msgs)
+    last['_self_chat'] = any(bool(m.get('_self_chat')) for m in msgs)
     last['_first_create_time'] = first.get('create_time') or last.get('create_time') or 0
     last['content'] = '\n'.join(parts) if parts else (last.get('content') or '')
     return last
@@ -273,6 +274,8 @@ class AgentDispatcher:
         return 'ok'
 
     async def submit(self, msg: dict, chat_name: str='', sender_name: str='', my_user_id: str='', self_chat: bool=False):
+        msg = dict(msg)
+        msg['_self_chat'] = bool(self_chat)
         is_owner = str(msg.get('from_id')) == str(my_user_id)
         cmd, remainder = self._parse_command(msg.get('content') or '')
         if cmd and is_owner and (remainder == '' or self_chat):
@@ -326,6 +329,7 @@ class AgentDispatcher:
         msg.pop('_raw_images', None)
         msg['_chat_name'] = chat_name or msg.get('_chat_name', '')
         msg['_sender_name'] = sender_name or msg.get('_sender_name', '')
+        msg['_self_chat'] = bool(msg.get('_self_chat'))
         sender_id = str(msg.get('from_id') or '')
         buf_key = (key, sender_id)
         now = time.time()
@@ -468,6 +472,7 @@ class AgentDispatcher:
         msg.pop('_raw_images', None)
         msg['_chat_name'] = chat_name or msg.get('_chat_name', '')
         msg['_sender_name'] = sender_name or msg.get('_sender_name', '')
+        msg['_self_chat'] = bool(msg.get('_self_chat'))
         key = key or self.session_key_of(msg)
         pending_id = self.storage.pending_add(key, msg) if self.storage else None
         if key not in self.workers:
@@ -762,6 +767,9 @@ class AgentDispatcher:
             lead = self.cfg.get('system_prompt') or INSTRUCTIONS
         chat_rules = self._chat_prompt_block(chat_id)
         allowed_dirs = self._allowed_dirs_block(msg)
+        ssh_block = ssh.prompt_block(self.account_id, chat_id=chat_id, is_self_chat=bool(msg.get('_self_chat')))
+        if ssh_block:
+            ssh_block = '\n' + ssh_block
         reply_cmd = f'lark send {chat_id} -m "<回复内容>"' + self.reply_flags(msg) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
         if self.cfg.get('takeover_mode') == 'assist' and msg.get('_task') is None:
@@ -772,7 +780,7 @@ class AgentDispatcher:
                 rules += '\n消息附带的 <images> 本地图片已下载: Codex 会直接作为图像附件传入,如看不到或使用 Claude Code / Antigravity 请直接读取对应 path 的图片文件后再回答。'
             if any(i.get('error') for i in imgs):
                 rules += '\n部分图片下载失败(见 <image error="..."/>),请如实说明,不要猜测图片内容。'
-        return self._memory_prefix(session_key, chat_id=chat_id) + body + '\n\n' + lead + chat_rules + allowed_dirs + '\n' + rules
+        return self._memory_prefix(session_key, chat_id=chat_id) + body + '\n\n' + lead + chat_rules + allowed_dirs + ssh_block + '\n' + rules
 
     async def _invoke_backend(self, session_key: str, prompt: str, chat_id: str, anchor: str,
                               images: list, extra_env: dict, on_proc):
@@ -830,6 +838,7 @@ class AgentDispatcher:
             'LARKX_TRIGGER_SENDER': sender_name or sender_id,
             'LARKX_TRIGGER_PREVIEW': preview[:200],
             'LARKX_TRIGGER_MSG_ID': str(msg.get('msg_id') or ''),
+            'LARKX_SELF_CHAT': '1' if msg.get('_self_chat') else '0',
         }
 
         status, error, out = 'success', '', ''

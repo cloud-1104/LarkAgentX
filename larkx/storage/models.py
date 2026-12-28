@@ -233,3 +233,44 @@ class ChatPrompt(Base):
     chat_id = Column(String(32), primary_key=True)
     prompt = Column(Text, default='')
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class SshApproval(Base):
+    """SSH 变更命令人工审批队列(写入需审批模式下拦截的待确认命令)。"""
+    __tablename__ = 'ssh_approvals'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    server_id = Column(String(48), nullable=False, index=True)
+    server_name = Column(String(128), default='')
+    chat_id = Column(String(32), default='', index=True)
+    chat_name = Column(String(256), default='')
+    sender = Column(String(256), default='')
+    command = Column(Text, nullable=False)
+    risk = Column(String(16), default='medium')
+    reason = Column(Text, default='')
+    status = Column(String(16), default='pending', index=True)
+    exit_code = Column(Integer, default=0)
+    output_preview = Column(Text, default='')
+    error = Column(Text, default='')
+    created_at = Column(BigInteger, default=0, index=True)
+    decided_at = Column(BigInteger, default=0)
+
+
+class SshAuditLog(Base):
+    """SSH 远端命令安全审计日志(记录所有放行/拦截/审批/执行结果)。"""
+    __tablename__ = 'ssh_audit_logs'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    server_id = Column(String(48), default='', index=True)
+    server_name = Column(String(128), default='')
+    chat_id = Column(String(32), default='', index=True)
+    chat_name = Column(String(256), default='')
+    sender = Column(String(256), default='')
+    source = Column(String(16), default='agent', index=True)
+    command = Column(Text, default='')
+    decision = Column(String(24), default='', index=True)
+    risk = Column(String(16), default='low')
+    reason = Column(Text, default='')
+    exit_code = Column(Integer, default=0)
+    duration_ms = Column(Integer, default=0)
+    output_preview = Column(Text, default='')
+    error = Column(Text, default='')
+    created_at = Column(BigInteger, default=0, index=True)

@@ -20,7 +20,7 @@ OUT_ICON = DESKTOP / 'LarkAgentX.ico'
 def _read_default_version() -> str:
     init_py = ROOT / 'larkx' / '__init__.py'
     m = re.search(r'__app_version__\s*=\s*["\']([^"\']+)["\']', init_py.read_text(encoding='utf-8'))
-    return m.group(1) if m else '1.2.1'
+    return m.group(1) if m else '1.2.2'
 
 
 DEFAULT_VERSION = _read_default_version()
@@ -65,6 +65,10 @@ HIDDEN_IMPORTS = [
     'socks',
     'cryptography.hazmat.primitives.ciphers.aead',
     'cryptography.hazmat.backends.openssl',
+    'cryptography.fernet',
+    'paramiko',
+    'bcrypt',
+    'nacl',
     'pystray._win32',
     'sqlalchemy.dialects.sqlite',
     'larkx.proto.lark_all_pb2',

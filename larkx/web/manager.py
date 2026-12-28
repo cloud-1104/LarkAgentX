@@ -13,7 +13,7 @@ from datetime import datetime
 
 from loguru import logger
 
-from .. import accounts, memory, profile, reports, tasks
+from .. import accounts, memory, profile, reports, ssh, ssh_guard, tasks
 from ..agent import get_backend
 from ..agent.backend import BACKENDS, list_models
 from ..auth import AuthExpired, LarkAuth
@@ -130,6 +130,22 @@ def _serialize_report(r, names: dict = None) -> dict:
     }
 
 
+def _serialize_ssh_approval(row, names: dict = None) -> dict:
+    names = names or {}
+    item = ssh.serialize_approval(row)
+    if item['chat_id'] and not item['chat_name']:
+        item['chat_name'] = names.get(item['chat_id']) or ''
+    return item
+
+
+def _serialize_ssh_audit(row, names: dict = None) -> dict:
+    names = names or {}
+    item = ssh.serialize_audit(row)
+    if item['chat_id'] and not item['chat_name']:
+        item['chat_name'] = names.get(item['chat_id']) or ''
+    return item
+
+
 class Conflict(Exception):
     pass
 
@@ -178,6 +194,8 @@ class Manager:
         self.logs = LogBuffer()
         self.updater = UpdateManager()
         self._client_lock = threading.Lock()
+        self._ssh_approval_lock = threading.Lock()
+        self._ssh_approving = set()
         self._client_fail = {}
         self._avatar_miss = {}
         self._p2p_peers = {}
@@ -1095,6 +1113,159 @@ class Manager:
             raise NotFound(f'没有这份工作报告: {report_id}')
         return {'ok': True}
 
+    # ---------- SSH 服务器管理、安全排查、命令审批与审计 ----------
+    def ssh_servers(self, account_id: str) -> list:
+        account_id = self.require(account_id)
+        return ssh.list_servers(account_id)
+
+    def create_ssh_server(self, account_id: str, data: dict) -> dict:
+        account_id = self.require(account_id)
+        return ssh.save_server(account_id, data)
+
+    def update_ssh_server(self, account_id: str, server_id: str, data: dict) -> dict:
+        account_id = self.require(account_id)
+        try:
+            return ssh.save_server(account_id, data, server_id=server_id)
+        except KeyError:
+            raise NotFound(f'服务器不存在: {server_id}')
+
+    def delete_ssh_server(self, account_id: str, server_id: str) -> dict:
+        account_id = self.require(account_id)
+        if not ssh.delete_server(account_id, server_id):
+            raise NotFound(f'服务器不存在: {server_id}')
+        return {'ok': True}
+
+    def test_ssh_server(self, account_id: str, server_id: str) -> dict:
+        """测试 SSH 服务器连通性。在线程里调。"""
+        account_id = self.require(account_id)
+        if not ssh.get_server(account_id, server_id):
+            raise NotFound(f'服务器不存在: {server_id}')
+        return ssh.test_connection(account_id, server_id)
+
+    def exec_ssh_command(self, account_id: str, server_id: str, command: str, bypass_approval: bool = False) -> dict:
+        """从控制台安全排查终端执行 SSH 命令（source='console', is_self_chat=True）。在线程里调。"""
+        account_id = self.require(account_id)
+        if not ssh.get_server(account_id, server_id):
+            raise NotFound(f'服务器不存在: {server_id}')
+        return ssh.exec_command(
+            account_id,
+            server_id,
+            command,
+            storage=self.storage(account_id),
+            is_self_chat=True,
+            source='console',
+            bypass_approval=bool(bypass_approval),
+        )
+
+    def ssh_guard_check(self, account_id: str, command: str, mode: str = 'readonly',
+                        extra_blocked: list = None, extra_allowed: list = None) -> dict:
+        self.require(account_id)
+        return ssh_guard.evaluate(command, mode=mode, extra_blocked=extra_blocked, extra_allowed=extra_allowed)
+
+    def ssh_approvals(self, account_id: str, status: str = None, server_id: str = None, limit: int = 50) -> list:
+        account_id = self.require(account_id)
+        limit = max(1, min(int(limit or 50), 200))
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        st_filter = (status or '').strip() or None
+        srv_filter = (server_id or '').strip() or None
+        rows = st.ssh_approval_list(status=st_filter, server_id=srv_filter, limit=limit)
+        return [_serialize_ssh_approval(r, names) for r in rows]
+
+    def approve_ssh_approval(self, account_id: str, approval_id: int) -> dict:
+        """批准并执行待审批的 SSH 变更命令。在线程里调。"""
+        account_id = self.require(account_id)
+        key = (account_id, int(approval_id))
+        with self._ssh_approval_lock:
+            if key in self._ssh_approving:
+                raise Conflict('该审批单正在执行中，请稍候')
+            self._ssh_approving.add(key)
+        try:
+            st = self.storage(account_id)
+            row = st.ssh_approval_get(approval_id)
+            if not row:
+                raise NotFound(f'没有这条 SSH 审批记录: {approval_id}')
+            if row.status != 'pending':
+                raise Conflict('该审批单已处理，不能重复审批')
+            result = ssh.exec_command(
+                account_id,
+                row.server_id,
+                row.command,
+                storage=st,
+                chat_id=row.chat_id or '',
+                chat_name=row.chat_name or '',
+                sender=row.sender or '',
+                is_self_chat=True,
+                source='approval',
+                bypass_approval=True,
+            )
+            preview = (result.get('stdout') or '').strip()
+            stderr_txt = (result.get('stderr') or '').strip()
+            if stderr_txt:
+                preview = (preview + '\n[stderr]\n' + stderr_txt).strip()
+            preview = preview[:4000]
+            ok = bool(result.get('ok'))
+            status = 'approved' if ok else 'failed'
+            exit_code = int(result.get('exit_code') if result.get('exit_code') is not None else -1)
+            updated = st.ssh_approval_update(
+                approval_id,
+                status=status,
+                exit_code=exit_code,
+                output_preview=preview,
+                error=(result.get('error') or '')[:1000],
+            )
+            names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+            return {
+                'ok': ok,
+                'approval': _serialize_ssh_approval(updated, names),
+                'result': result,
+            }
+        finally:
+            with self._ssh_approval_lock:
+                self._ssh_approving.discard(key)
+
+    def reject_ssh_approval(self, account_id: str, approval_id: int) -> dict:
+        account_id = self.require(account_id)
+        key = (account_id, int(approval_id))
+        with self._ssh_approval_lock:
+            if key in self._ssh_approving:
+                raise Conflict('该审批单正在执行中，无法拒绝')
+            st = self.storage(account_id)
+            row = st.ssh_approval_get(approval_id)
+            if not row:
+                raise NotFound(f'没有这条 SSH 审批记录: {approval_id}')
+            if row.status != 'pending':
+                raise Conflict('该审批单已处理，不能重复操作')
+            updated = st.ssh_approval_update(approval_id, status='rejected')
+        st.ssh_audit_add(
+            server_id=row.server_id or '',
+            server_name=row.server_name or '',
+            command=ssh_guard.redact_command(row.command or ''),
+            decision='rejected',
+            risk=row.risk or 'medium',
+            reason=row.reason or '已在控制台拒绝执行',
+            chat_id=row.chat_id or '',
+            chat_name=row.chat_name or '',
+            sender=row.sender or '',
+            source='approval',
+            exit_code=-1,
+            duration_ms=0,
+            output_preview='',
+            error='',
+        )
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return {'ok': True, 'approval': _serialize_ssh_approval(updated, names)}
+
+    def ssh_audit(self, account_id: str, server_id: str = None, decision: str = None, limit: int = 50) -> list:
+        account_id = self.require(account_id)
+        limit = max(1, min(int(limit or 50), 200))
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        srv_filter = (server_id or '').strip() or None
+        dec_filter = (decision or '').strip() or None
+        rows = st.ssh_audit_list(server_id=srv_filter, decision=dec_filter, limit=limit)
+        return [_serialize_ssh_audit(r, names) for r in rows]
+
     # ---------- 数据 ----------
     def overview(self, account_id: str) -> dict:
         account_id = self.require(account_id)
@@ -1128,6 +1299,8 @@ class Manager:
         )
         pending_drafts = st.draft_list(status='pending', limit=50)
         draft_count = st.draft_pending_count()
+        pending_ssh_approvals = st.ssh_approval_list(status='pending', limit=50)
+        ssh_pending_count = st.ssh_approval_pending_count()
         todo_counts = st.todo_counts()
         active_takeovers = st.takeover_active_map(now=now)
         takeovers = [
@@ -1170,11 +1343,13 @@ class Manager:
                 'todo_open': int(todo_counts.get('open', 0)),
                 'todo_pending': int(todo_counts.get('pending_confirm', 0)),
                 'todo_overdue': int(todo_counts.get('overdue', 0)),
+                'ssh_pending_approvals': ssh_pending_count,
             },
             'live': live,
             'send_failures': [_serialize_failure(r, names) for r in failures_7d[:15]],
             'missed': missed,
             'drafts': [_serialize_draft(d, names) for d in pending_drafts],
+            'ssh_approvals': [_serialize_ssh_approval(a, names) for a in pending_ssh_approvals],
             'latest_briefing': _serialize_briefing(st.briefing_latest()),
             'takeovers': takeovers,
         }

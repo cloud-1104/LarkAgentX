@@ -162,15 +162,25 @@ def _is_agent() -> bool:
     return os.environ.get('LARKX_AGENT') == '1'
 
 
+def _read_stdin_utf8() -> str:
+    """从标准输入原样读取命令/文本（兼容单测中无 .buffer 的 StringIO）。"""
+    buf = getattr(sys.stdin, 'buffer', None)
+    if buf is not None:
+        data = buf.read()
+        if isinstance(data, bytes):
+            try:
+                return data.decode('utf-8')
+            except UnicodeDecodeError:
+                return data.decode(locale.getpreferredencoding(False), errors='replace')
+        return str(data)
+    return str(sys.stdin.read())
+
+
 def _read_text(parts: list) -> str:
     """命令行里的文字;只写一个 - 时从标准输入读(多行 markdown 用)。"""
     if parts != ['-']:
         return ' '.join(parts)
-    data = sys.stdin.buffer.read()
-    try:
-        return data.decode('utf-8')
-    except UnicodeDecodeError:
-        return data.decode(locale.getpreferredencoding(False), errors='replace')
+    return _read_stdin_utf8()
 
 
 def _parse_mentions(client, chat_id: str, items: list) -> list:
@@ -465,6 +475,119 @@ def cmd_briefing(args):
     if not rows:
         print('(还没有每日工作简报)')
     return 0
+
+
+def cmd_ssh(args):
+    from . import ssh
+    account_id = accounts.normalize(args.account)
+    agent = _is_agent()
+    chat_id = (getattr(args, 'chat', None) or os.environ.get('LARKX_CHAT_ID') or '').strip()
+    is_self_chat = (os.environ.get('LARKX_SELF_CHAT') == '1') if agent else True
+    sender = (os.environ.get('LARKX_TRIGGER_SENDER') or '').strip()
+    action = getattr(args, 'action', 'list') or 'list'
+    as_json = bool(getattr(args, 'json', False))
+
+    if action == 'list':
+        if agent:
+            rows = ssh.authorized_servers_for_chat(account_id, chat_id=chat_id, is_self_chat=is_self_chat)
+            safe_rows = [
+                {'id': s['id'], 'name': s['name'], 'mode': s['mode'], 'description': s['description']}
+                for s in rows
+            ]
+            if as_json:
+                _print_json(safe_rows)
+                return 0
+            if not safe_rows:
+                print('(当前会话没有已授权的服务器)')
+                return 0
+            for s in safe_rows:
+                desc = f' | {s["description"]}' if s['description'] else ''
+                print(f"{s['id']}\t[{s['mode']}]\t{s['name']}{desc}")
+            return 0
+        rows = ssh.list_servers(account_id)
+        if as_json:
+            _print_json(rows)
+            return 0
+        if not rows:
+            print('(还没有配置 SSH 服务器)')
+            return 0
+        for s in rows:
+            st_label = 'enabled' if s['enabled'] else 'disabled'
+            desc = f' | {s["description"]}' if s['description'] else ''
+            print(f"{s['id']}\t[{s['mode']}/{st_label}]\t{s['name']}\t{s['username']}@{s['host']}:{s['port']}{desc}")
+        return 0
+
+    if action == 'test':
+        sid = args.server_id
+        if agent:
+            srv = ssh.get_server(account_id, sid)
+            if not srv or not ssh.is_chat_authorized(srv, chat_id=chat_id, is_self_chat=is_self_chat):
+                res = {'ok': False, 'latency_ms': 0, 'hostname': '', 'uname': '', 'error': f'当前会话无权测试服务器: {sid}'}
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(res['error'], file=sys.stderr)
+                return 1
+        res = ssh.test_connection(account_id, sid)
+        if as_json:
+            _print_json(res)
+            return 0 if res['ok'] else 1
+        if res['ok']:
+            print(f"OK {sid} ({res['latency_ms']}ms) {res['hostname']} | {res['uname']}")
+            return 0
+        print(f"连接失败 {sid}: {res['error']}", file=sys.stderr)
+        return 1
+
+    if action == 'exec':
+        parts = list(getattr(args, 'command', []) or [])
+        if getattr(args, 'stdin', False) or parts == ['-']:
+            command = _read_stdin_utf8().lstrip('\ufeff').strip()
+        else:
+            command = ' '.join(parts).strip()
+        if not command:
+            print('请提供要执行的远端命令', file=sys.stderr)
+            return 1
+        st = Storage(account_id=account_id)
+        try:
+            res = ssh.exec_command(
+                account_id,
+                args.server_id,
+                command,
+                storage=st,
+                chat_id=chat_id,
+                sender=sender,
+                is_self_chat=is_self_chat,
+                source='agent' if agent else 'cli',
+            )
+        finally:
+            st.close()
+        if as_json:
+            _print_json(res)
+            if res['ok']:
+                return 0
+            return 2 if res['decision'] == 'pending_approval' else 1
+        if res['decision'] == 'pending_approval':
+            print(
+                f"[待人工审批 #{res['approval_id']}] {res['error']}。请在控制台「概览」或「服务器 -> 命令审批」确认后执行。",
+                file=sys.stderr,
+            )
+            return 2
+        if res['decision'] == 'denied':
+            print(f"[安全拦截/{res['risk']}] {res['reason']}", file=sys.stderr)
+            return 1
+        if res['decision'] == 'error':
+            print(f"[执行错误] {res['error']}", file=sys.stderr)
+            return 1
+        if res['stdout']:
+            print(res['stdout'], end='' if res['stdout'].endswith('\n') else '\n')
+        if res['stderr']:
+            print(res['stderr'], end='' if res['stderr'].endswith('\n') else '\n', file=sys.stderr)
+        if res['truncated']:
+            print('[提示: 远端输出超过 16KB 已截断]', file=sys.stderr)
+        return 0 if res['exit_code'] == 0 else (res['exit_code'] if 1 <= res['exit_code'] <= 125 else 1)
+
+    print(f'未知 ssh 子命令: {action}', file=sys.stderr)
+    return 1
 
 
 def cmd_task(args):
@@ -813,6 +936,20 @@ def main():
     q.add_argument('--summary', required=True)
     q.add_argument('--important', default='[]')
     q.add_argument('--followups', default='[]')
+    p = sub.add_parser('ssh', parents=[acct], help='安全隔离 SSH 服务器排查与执行')
+    p.set_defaults(fn=cmd_ssh, action='list', json=False)
+    ssub = p.add_subparsers(dest='action')
+    q = ssub.add_parser('list', parents=[sub_acct], help='列出可用服务器')
+    q.add_argument('--json', action='store_true')
+    q = ssub.add_parser('test', parents=[sub_acct], help='测试服务器 SSH 连通性')
+    q.add_argument('server_id', metavar='SERVER_ID')
+    q.add_argument('--json', action='store_true')
+    q = ssub.add_parser('exec', parents=[sub_acct], help='在指定服务器上执行受防火墙保护的命令')
+    q.add_argument('server_id', metavar='SERVER_ID')
+    q.add_argument('command', nargs='*', metavar='COMMAND', help='要执行的远端命令; 只写 - 时从标准输入原样读取')
+    q.add_argument('--stdin', action='store_true', help='从标准输入原样读取远端命令(避免引号与 $VAR 被本机 Shell 转义)')
+    q.add_argument('--chat', default='', help='指定会话 id(在 agent 里执行时默认读取 LARKX_CHAT_ID)')
+    q.add_argument('--json', action='store_true')
     p = sub.add_parser('task', parents=[acct], help='定时任务:到点后交给 agent 处理')
     p.set_defaults(fn=cmd_task, action='list', args=[])
     tsub = p.add_subparsers(dest='action')
@@ -875,10 +1012,13 @@ def main():
     if extra:
         # 消息内容是可变长的位置参数,写在选项后面时(lark send c1 -m "内容")argparse 会把它当成多余参数,这里接回去。
         # 只有长得像选项名的(--foo、-x)才算写错;「- 列表项」「-5 度」这种是正文
-        target = {cmd_send: 'text', cmd_task: 'args', cmd_memory: 'args', cmd_todo: 'args'}.get(getattr(args, 'fn', None))
-        if not target or any(_OPTION_LIKE.fullmatch(x) for x in extra):
-            parser.error('unrecognized arguments: ' + ' '.join(extra))
-        setattr(args, target, list(getattr(args, target) or []) + extra)
+        if getattr(args, 'fn', None) is cmd_ssh and getattr(args, 'action', None) == 'exec':
+            args.command = list(getattr(args, 'command', None) or []) + extra
+        else:
+            target = {cmd_send: 'text', cmd_task: 'args', cmd_memory: 'args', cmd_todo: 'args'}.get(getattr(args, 'fn', None))
+            if not target or any(_OPTION_LIKE.fullmatch(x) for x in extra):
+                parser.error('unrecognized arguments: ' + ' '.join(extra))
+            setattr(args, target, list(getattr(args, target) or []) + extra)
     if hasattr(args, 'account') and not args.account:
         # agent 里执行时,没写 --account 就用调起它的那个账号(见 agent/backend.py)
         args.account = os.environ.get('LARKX_ACCOUNT') or None
