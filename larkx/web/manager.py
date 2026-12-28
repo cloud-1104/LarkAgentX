@@ -1,6 +1,7 @@
 """web 进程里的账号运行时: 每个账号一个 Listener 任务 + 可选的一个扫码登录流程 + 一份内存日志。"""
 import asyncio
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ from datetime import datetime
 
 from loguru import logger
 
-from .. import accounts, memory, profile, tasks
+from .. import accounts, memory, profile, reports, tasks
 from ..agent import get_backend
 from ..agent.backend import BACKENDS, list_models
 from ..auth import AuthExpired, LarkAuth
@@ -21,6 +22,7 @@ from ..listener import Listener
 from ..region import REGIONS, get_region
 from ..storage import Storage
 from .login import LoginFlow
+from .updater import UpdateManager
 
 
 _ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
@@ -29,6 +31,103 @@ _ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 def _plain(text) -> str:
     """搜索结果里的高亮标记去掉,只留文字。"""
     return re.sub(r'<[^>]*>', '', str(text or '')).strip()
+
+
+def _json_loads(raw: str, default):
+    if not raw:
+        return default
+    try:
+        v = json.loads(raw)
+        return v if isinstance(v, type(default)) else default
+    except Exception:
+        return default
+
+
+def _serialize_failure(r, names: dict) -> dict:
+    return {
+        'id': r.id,
+        'chat_id': r.chat_id or '',
+        'chat': r.chat_name or names.get(r.chat_id) or r.chat_id or '',
+        'anchor': r.anchor or '',
+        'source': r.source or 'agent',
+        'content_preview': r.content_preview or '',
+        'error': r.error or '',
+        'created_at': int(r.created_at or 0),
+    }
+
+
+def _serialize_draft(d, names: dict) -> dict:
+    return {
+        'id': d.id,
+        'chat_id': d.chat_id or '',
+        'chat': d.chat_name or names.get(d.chat_id) or d.chat_id or '',
+        'anchor': d.anchor or '',
+        'quote_id': d.quote_id or '',
+        'markdown': bool(d.markdown),
+        'content': d.content or '',
+        'trigger_sender': d.trigger_sender or '',
+        'trigger_preview': d.trigger_preview or '',
+        'status': d.status or 'pending',
+        'created_at': int(d.created_at or 0),
+        'updated_at': int(d.updated_at or 0),
+        'sent_msg_id': d.sent_msg_id or '',
+    }
+
+
+def _serialize_briefing(b):
+    if not b:
+        return None
+    return {
+        'id': b.id,
+        'date_key': b.date_key or '',
+        'summary': b.summary or '',
+        'important_items': _json_loads(b.important_items_json, []),
+        'followups': _json_loads(b.followups_json, []),
+        'stats': _json_loads(b.stats_json, {}),
+        'created_at': int(b.created_at or 0),
+    }
+
+
+def _serialize_todo(t, names: dict = None) -> dict:
+    names = names or {}
+    return {
+        'id': t.id,
+        'title': t.title or '',
+        'detail': t.detail or '',
+        'source_chat_id': t.source_chat_id or '',
+        'source_chat_name': t.source_chat_name or (names.get(t.source_chat_id) if t.source_chat_id else '') or '',
+        'source_msg_id': t.source_msg_id or '',
+        'source_anchor': t.source_anchor or '',
+        'source_sender': t.source_sender or '',
+        'role': t.role or 'assigned_to_me',
+        'priority': t.priority or 'medium',
+        'due_text': t.due_text or '',
+        'due_at': int(t.due_at or 0),
+        'status': t.status or 'open',
+        'created_by': t.created_by or 'user',
+        'created_at': int(t.created_at or 0),
+        'updated_at': int(t.updated_at or 0),
+        'completed_at': int(t.completed_at or 0),
+    }
+
+
+def _serialize_report(r, names: dict = None) -> dict:
+    names = names or {}
+    return {
+        'id': r.id,
+        'kind': r.kind or 'daily',
+        'period_key': r.period_key or '',
+        'title': r.title or '',
+        'content': r.content or '',
+        'evidence': _json_loads(r.evidence_json, {}),
+        'status': r.status or 'draft',
+        'target_chat_id': r.target_chat_id or '',
+        'target_chat_name': (names.get(r.target_chat_id) or r.target_chat_id) if r.target_chat_id else '',
+        'sent_msg_id': r.sent_msg_id or '',
+        'created_at': int(r.created_at or 0),
+        'updated_at': int(r.updated_at or 0),
+        'sent_at': int(r.sent_at or 0),
+    }
 
 
 class Conflict(Exception):
@@ -76,6 +175,7 @@ class Manager:
         self.storages = {}
         self.clients = {}
         self.logs = LogBuffer()
+        self.updater = UpdateManager()
         self._client_lock = threading.Lock()
         self._client_fail = {}
         self._avatar_miss = {}
@@ -86,6 +186,9 @@ class Manager:
         self._names = {}
         self._loop = None
         self._sink_id = logger.add(self.logs.sink, level='INFO', format='{message}')
+
+    def set_exit_callback(self, fn):
+        self.updater.set_exit_callback(fn)
 
     # ---------- 账号 ----------
     def require(self, account_id: str) -> str:
@@ -133,7 +236,7 @@ class Manager:
             'error': error,
             'backend': settings['agent_backend'],
             'memory': bool(settings['memory_enabled']),
-            'queue': listener.stats() if listener else {'busy': 0, 'queued': 0},
+            'queue': listener.stats() if listener else {'busy': 0, 'queued': 0, 'coalescing': 0, 'stuck': 0},
             'login': login.snapshot() if login and not login.done else None,
         }
 
@@ -246,12 +349,29 @@ class Manager:
             'deny_reply': cfg['deny_reply'],
             'memory_enabled': bool(cfg['memory_enabled']),
             'memory_review_at': cfg['memory_review_at'],
+            'coalesce_seconds': int(cfg.get('coalesce_seconds') or 0),
+            'coalesce_max_seconds': int(cfg.get('coalesce_max_seconds') or 0),
+            'takeover_mode': cfg.get('takeover_mode') or 'human_first',
+            'takeover_pause_minutes': int(cfg.get('takeover_pause_minutes') or 0),
+            'pre_reply_human_check': bool(cfg.get('pre_reply_human_check', True)),
+            'anti_loop_enabled': bool(cfg.get('anti_loop_enabled', True)),
+            'anti_loop_max_turns': int(cfg.get('anti_loop_max_turns') or 3),
+            'anti_loop_window_seconds': int(cfg.get('anti_loop_window_seconds') or 300),
+            'anti_loop_cooldown_seconds': int(cfg.get('anti_loop_cooldown_seconds') or 600),
+            'anti_loop_chat_max_replies': int(cfg.get('anti_loop_chat_max_replies') or 12),
+            'anti_loop_ai_markers': list(cfg.get('anti_loop_ai_markers') or []),
+            'stuck_threshold_seconds': int(cfg.get('stuck_threshold_seconds') or 180),
+            'daily_report_at': cfg.get('daily_report_at') or '',
+            'weekly_report_day': int(cfg.get('weekly_report_day') if cfg.get('weekly_report_day') is not None else 4),
+            'weekly_report_at': cfg.get('weekly_report_at') or '',
+            'report_send_self': bool(cfg.get('report_send_self', True)),
+            'report_git_repos': list(cfg.get('report_git_repos') or []),
             'triggers': cfg['triggers'],
         }
 
     def save_settings(self, account_id: str, data: dict) -> dict:
         account_id = self.require(account_id)
-        workdir = data['workdir'].strip()
+        workdir = (data.get('workdir') or '').strip()
         if workdir and not os.path.isdir(workdir):
             raise ValueError(f'工作目录不存在: {workdir}')
         seen_dirs, allowed_dirs = set(), []
@@ -263,8 +383,29 @@ class Manager:
                 raise ValueError(f'允许访问目录不存在: {d}')
             seen_dirs.add(d)
             allowed_dirs.append(d)
-        data = {**data, 'workdir': workdir, 'allowed_dirs': allowed_dirs}
-        accounts.update_meta(account_id, name=data['remark'].strip(), autostart=data['autostart'])
+        seen_repos, report_git_repos = set(), []
+        for raw in (data.get('report_git_repos') or []):
+            d = str(raw).strip()
+            if not d or d in seen_repos:
+                continue
+            if not os.path.isdir(d):
+                raise ValueError(f'日报 Git 仓库目录不存在: {d}')
+            seen_repos.add(d)
+            report_git_repos.append(d)
+        seen_markers, anti_loop_ai_markers = set(), []
+        for raw in (data.get('anti_loop_ai_markers') or []):
+            m = str(raw).strip()
+            if m and m not in seen_markers:
+                seen_markers.add(m)
+                anti_loop_ai_markers.append(m)
+        data = {
+            **data,
+            'workdir': workdir,
+            'allowed_dirs': allowed_dirs,
+            'report_git_repos': report_git_repos,
+            'anti_loop_ai_markers': anti_loop_ai_markers,
+        }
+        accounts.update_meta(account_id, name=(data.get('remark') or '').strip(), autostart=bool(data.get('autostart')))
         accounts.save_settings(account_id, data)
         return {'applied': self._apply_running(account_id)}
 
@@ -475,11 +616,19 @@ class Manager:
     def send_message(self, account_id: str, chat_id: str, text: str, root_id: str = None) -> dict:
         """从网页发一条消息。在线程里调。先落库再让回显补全,和 lark send 同一套。"""
         account_id = self.require(account_id)
-        client = self.api_client(account_id)
-        msg_id = client.send_msg(text, chat_id, root_id=root_id)
-        if not msg_id:
-            raise ValueError('发送失败，未能确认消息已发出')
-        self.storage(account_id).save_sent(msg_id, chat_id, text, client.auth.user_id, root_id=root_id)
+        st = self.storage(account_id)
+        try:
+            client = self.api_client(account_id)
+            msg_id = client.send_msg(text, chat_id, root_id=root_id)
+            if not msg_id:
+                raise ValueError('发送失败，未能确认消息已发出')
+        except Exception as e:
+            st.send_failure_add(chat_id, str(e), content_preview=(text or '')[:200], anchor=root_id or '', source='web')
+            raise
+        st.save_sent(msg_id, chat_id, text, client.auth.user_id, root_id=root_id)
+        listener = self.listeners.get(account_id)
+        if listener and listener.active:
+            listener.notify_human_send(chat_id, anchor=root_id or '')
         return {'msg_id': msg_id}
 
     def pull_history(self, account_id: str, chat_id: str, count: int = 50) -> dict:
@@ -529,25 +678,89 @@ class Manager:
         return [{'id': i, 'name': names.get(i) or self._names.get((account_id, i)) or '', 'desc': '',
                  'avatar': f'/api/accounts/{account_id}/avatars/user/{i}'} for i in ids]
 
-    # ---------- 长期记忆、定时任务 ----------
-    def memory(self, account_id: str) -> dict:
+    # ---------- 长期记忆、项目、简报、定时任务 ----------
+    def memory(self, account_id: str, scope: str = 'personal', target: str = '') -> dict:
         account_id = self.require(account_id)
-        items = memory.entries(account_id)
-        return {'entries': items, 'used': memory.used(items), 'limit': memory.MEMORY_LIMIT,
-                'last_review': accounts.read_meta(account_id).get('memory_review_last') or ''}
+        scope = (scope or 'personal').strip().lower()
+        target = str(target or '').strip()
+        if scope not in memory.SCOPE_LIMITS:
+            raise ValueError(f'未知记忆分类: {scope}')
+        try:
+            items = memory.entries(account_id, scope=scope, target=target) if (scope == 'personal' or target) else []
+        except memory.MemoryEditError as e:
+            raise ValueError(str(e))
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        chat_memories = [
+            {**cm, 'chat_name': names.get(cm['chat_id']) or cm['chat_id']}
+            for cm in memory.list_chat_memories(account_id)
+        ]
+        return {
+            'scope': scope,
+            'target': '' if scope == 'personal' else target,
+            'entries': items,
+            'used': memory.used(items),
+            'limit': memory.limit_of(scope),
+            'last_review': accounts.read_meta(account_id).get('memory_review_last') or '',
+            'projects': memory.list_projects(account_id),
+            'chat_memories': chat_memories,
+        }
 
-    def memory_change(self, account_id: str, action: str, n: int = 0, text: str = '') -> dict:
+    def memory_change(self, account_id: str, action: str, n: int = 0, text: str = '',
+                      scope: str = 'personal', target: str = '') -> dict:
         account_id = self.require(account_id)
         try:
             if action == 'add':
-                memory.add(account_id, text)
+                memory.add(account_id, text, scope=scope, target=target)
             elif action == 'edit':
-                memory.edit(account_id, n, text)
+                memory.edit(account_id, n, text, scope=scope, target=target)
             else:
-                memory.remove(account_id, n)
+                memory.remove(account_id, n, scope=scope, target=target)
         except memory.MemoryEditError as e:
             raise ValueError(str(e))
-        return self.memory(account_id)
+        return self.memory(account_id, scope=scope, target=target)
+
+    def memory_projects(self, account_id: str) -> list:
+        account_id = self.require(account_id)
+        return memory.list_projects(account_id)
+
+    def create_memory_project(self, account_id: str, name: str, description: str = '', chats: list = None) -> dict:
+        account_id = self.require(account_id)
+        try:
+            return memory.create_project(account_id, name=name, description=description, chats=chats)
+        except memory.MemoryEditError as e:
+            raise ValueError(str(e))
+
+    def update_memory_project(self, account_id: str, project_id: str, name: str = None,
+                              description: str = None, chats: list = None) -> dict:
+        account_id = self.require(account_id)
+        try:
+            return memory.update_project(account_id, project_id, name=name, description=description, chats=chats)
+        except memory.MemoryEditError as e:
+            raise ValueError(str(e))
+
+    def delete_memory_project(self, account_id: str, project_id: str) -> dict:
+        account_id = self.require(account_id)
+        try:
+            ok = memory.delete_project(account_id, project_id)
+        except memory.MemoryEditError as e:
+            raise ValueError(str(e))
+        if not ok:
+            raise NotFound(f'项目不存在: {project_id}')
+        return {'ok': True}
+
+    def set_chat_projects(self, account_id: str, chat_id: str, project_ids: list) -> dict:
+        account_id = self.require(account_id)
+        try:
+            bound = memory.set_chat_projects(account_id, chat_id, project_ids)
+        except memory.MemoryEditError as e:
+            raise ValueError(str(e))
+        return {'chat_id': str(chat_id), 'project_ids': [p['id'] for p in bound], 'projects': bound}
+
+    def briefings(self, account_id: str, limit: int = 14) -> list:
+        account_id = self.require(account_id)
+        limit = max(1, min(int(limit or 14), 100))
+        return [_serialize_briefing(b) for b in self.storage(account_id).briefing_list(limit=limit)]
 
     def memory_review(self, account_id: str) -> dict:
         """「立即回顾」。在线程里调(要等后台确认开始了没有)。"""
@@ -571,14 +784,306 @@ class Manager:
         account_id = self.require(account_id)
         st = self.storage(account_id)
         names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
-        return [{'id': t.id, 'kind': t.kind, 'when': tasks.describe(t), 'next_run': t.run_at, 'chat_id': t.chat_id,
-                 'chat': names.get(t.chat_id) or t.chat_id, 'anchor': t.anchor, 'content': t.content, 'created_by': t.created_by}
-                for t in st.task_list()]
+        return [{
+            'id': t.id, 'kind': t.kind, 'when': tasks.describe(t), 'next_run': t.run_at, 'chat_id': t.chat_id,
+            'chat': names.get(t.chat_id) or t.chat_id, 'anchor': t.anchor, 'content': t.content, 'created_by': t.created_by,
+            'last_run_at': int(t.last_run_at or 0),
+            'last_status': t.last_status or '',
+            'last_error': t.last_error or '',
+            'last_duration_ms': int(t.last_duration_ms or 0),
+            'run_count': int(t.run_count or 0),
+        } for t in st.task_list()]
+
+    def task_runs(self, account_id: str, task_id: int = None, limit: int = 50) -> list:
+        account_id = self.require(account_id)
+        limit = max(1, min(int(limit or 50), 200))
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return [{
+            'id': r.id,
+            'task_id': int(r.task_id or 0),
+            'chat_id': r.chat_id or '',
+            'chat': r.chat_name or names.get(r.chat_id) or r.chat_id or '',
+            'anchor': r.anchor or '',
+            'kind': r.kind or 'once',
+            'content': r.content or '',
+            'status': r.status or '',
+            'started_at': int(r.started_at or 0),
+            'finished_at': int(r.finished_at or 0),
+            'duration_ms': int(r.duration_ms or 0),
+            'error': r.error or '',
+            'output_preview': r.output_preview or '',
+        } for r in st.task_runs_list(task_id=task_id, limit=limit)]
 
     def remove_task(self, account_id: str, task_id: int) -> dict:
         account_id = self.require(account_id)
         if not self.storage(account_id).task_remove(task_id):
             raise NotFound(f'没有这个定时任务: {task_id}')
+        return {'ok': True}
+
+    # ---------- 运行监控、接管、草稿、防循环、漏回与失败 ----------
+    def interrupt_session(self, account_id: str, session_key: str) -> dict:
+        account_id = self.require(account_id)
+        listener = self.listeners.get(account_id)
+        if not listener:
+            return {'stopped': False, 'dropped_coalesced': 0}
+        return listener.interrupt_session(session_key)
+
+    def remove_send_failure(self, account_id: str, failure_id: int) -> dict:
+        account_id = self.require(account_id)
+        if not self.storage(account_id).send_failure_remove(failure_id):
+            raise NotFound(f'没有这条发送失败记录: {failure_id}')
+        return {'ok': True}
+
+    def dismiss_missed(self, account_id: str, msg_id: str, chat_id: str = '') -> dict:
+        account_id = self.require(account_id)
+        self.storage(account_id).missed_dismiss(msg_id, chat_id)
+        return {'ok': True}
+
+    def reset_antiloop(self, account_id: str, chat_id: str) -> dict:
+        account_id = self.require(account_id)
+        listener = self.listeners.get(account_id)
+        if listener:
+            listener.reset_loop_guard(chat_id)
+        return {'ok': True}
+
+    def get_takeover(self, account_id: str, chat_id: str) -> dict:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        info = st.takeover_get(chat_id)
+        info['chat'] = st.get_chat_name(chat_id) or str(chat_id)
+        return info
+
+    def set_takeover(self, account_id: str, chat_id: str, pause_minutes: int, reason: str = '') -> dict:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        clean_reason = (reason or '').strip() or ('手动暂停' if pause_minutes > 0 else '')
+        st.takeover_set_pause(chat_id, pause_minutes, reason=clean_reason)
+        info = st.takeover_get(chat_id)
+        info['chat'] = st.get_chat_name(chat_id) or str(chat_id)
+        return info
+
+    def drafts(self, account_id: str, status: str = 'pending', chat_id: str = None) -> list:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        st_filter = None if status in ('', 'all', None) else status
+        return [_serialize_draft(d, names) for d in st.draft_list(status=st_filter, chat_id=chat_id or None)]
+
+    def update_draft(self, account_id: str, draft_id: int, content: str) -> dict:
+        account_id = self.require(account_id)
+        if not (content or '').strip():
+            raise ValueError('草稿内容不能为空')
+        st = self.storage(account_id)
+        row = st.draft_update(draft_id, content)
+        if not row:
+            raise NotFound(f'没有这条回复草稿: {draft_id}')
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return _serialize_draft(row, names)
+
+    def send_draft(self, account_id: str, draft_id: int, content: str = None) -> dict:
+        """确认发送草稿。在线程里调。"""
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        draft = st.draft_get(draft_id)
+        if not draft:
+            raise NotFound(f'没有这条回复草稿: {draft_id}')
+        if draft.status != 'pending':
+            raise Conflict('该草稿已发送或已丢弃')
+        text = content if content is not None else (draft.content or '')
+        if not text.strip():
+            raise ValueError('回复内容不能为空')
+        if content is not None and content != draft.content:
+            st.draft_update(draft_id, text)
+        mentions = _json_loads(draft.mentions_json, [])
+        root_id = draft.anchor or None
+        quote_id = draft.quote_id or None
+        from ..proto.compose import plain_markdown
+        try:
+            client = self.api_client(account_id)
+            if draft.markdown:
+                msg_id = client.send(
+                    draft.chat_id,
+                    markdown=text,
+                    mentions=mentions or None,
+                    root_id=root_id,
+                    quote_id=quote_id,
+                )
+                saved_text, msg_type, msg_type_name = plain_markdown(text), 2, 'POST'
+            else:
+                msg_id = client.send(
+                    draft.chat_id,
+                    text=text,
+                    mentions=mentions or None,
+                    root_id=root_id,
+                    quote_id=quote_id,
+                )
+                saved_text, msg_type, msg_type_name = text, 4, 'TEXT'
+            if not msg_id:
+                raise ValueError('发送失败，未能确认消息已发出')
+        except Exception as e:
+            st.send_failure_add(draft.chat_id, str(e), content_preview=text[:200], anchor=draft.anchor or '', source='draft')
+            raise
+        st.save_sent(msg_id, draft.chat_id, saved_text, client.auth.user_id, root_id=root_id, msg_type=msg_type, msg_type_name=msg_type_name)
+        st.mark_agent_sent(msg_id, draft.chat_id)
+        st.draft_mark_sent(draft_id, msg_id)
+        updated = st.draft_get(draft_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return {'ok': True, 'msg_id': msg_id, 'draft': _serialize_draft(updated, names)}
+
+    def discard_draft(self, account_id: str, draft_id: int) -> dict:
+        account_id = self.require(account_id)
+        if not self.storage(account_id).draft_discard(draft_id):
+            raise NotFound(f'没有这条回复草稿: {draft_id}')
+        return {'ok': True}
+
+    # ---------- 智能待办中心 ----------
+    def todos(self, account_id: str, status: str = 'all', role: str = 'all') -> dict:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        rows = st.todo_list(status=status, role=role)
+        return {
+            'items': [_serialize_todo(t, names) for t in rows],
+            'counts': st.todo_counts(),
+        }
+
+    def create_todo(self, account_id: str, data: dict) -> dict:
+        account_id = self.require(account_id)
+        title = (data.get('title') or '').strip()
+        if not title:
+            raise ValueError('待办标题不能为空')
+        st = self.storage(account_id)
+        row = st.todo_add(
+            title=title,
+            detail=data.get('detail') or '',
+            source_chat_id=data.get('source_chat_id') or '',
+            source_chat_name=data.get('source_chat_name') or '',
+            source_sender=data.get('source_sender') or '',
+            role=data.get('role') or 'assigned_to_me',
+            priority=data.get('priority') or 'medium',
+            due_text=data.get('due_text') or '',
+            due_at=int(data.get('due_at') or 0),
+            status=data.get('status') or 'open',
+            created_by='user',
+        )
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return _serialize_todo(row, names)
+
+    def update_todo(self, account_id: str, todo_id: int, fields: dict) -> dict:
+        account_id = self.require(account_id)
+        clean = dict(fields)
+        if 'title' in clean:
+            clean['title'] = (clean['title'] or '').strip()
+            if not clean['title']:
+                raise ValueError('待办标题不能为空')
+        st = self.storage(account_id)
+        row = st.todo_update(todo_id, **clean)
+        if not row:
+            raise NotFound(f'没有这条待办事项: {todo_id}')
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return _serialize_todo(row, names)
+
+    def delete_todo(self, account_id: str, todo_id: int) -> dict:
+        account_id = self.require(account_id)
+        if not self.storage(account_id).todo_delete(todo_id):
+            raise NotFound(f'没有这条待办事项: {todo_id}')
+        return {'ok': True}
+
+    def extract_todos(self, account_id: str) -> dict:
+        account_id = self.require(account_id)
+        cfg = accounts.get_settings(account_id)
+        if cfg['agent_backend'] == 'none':
+            raise Conflict('没有接入 Agent，无法自动提取待办')
+        listener = self.listeners.get(account_id)
+        result = listener.extract_todos_now() if listener else ''
+        if not result:
+            raise Conflict('账号运行中才能自动提取待办，请先启动')
+        if result == 'empty':
+            raise Conflict('最近 48 小时没有聊天记录，无需提取')
+        if result == 'busy':
+            raise Conflict('上一次待办提取还没结束')
+        return {'ok': True}
+
+    # ---------- 自动工作日报 / 周报 ----------
+    def list_reports(self, account_id: str, kind: str = 'all') -> list:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        k = kind if kind in ('daily', 'weekly') else None
+        return [_serialize_report(r, names) for r in st.report_list(kind=k)]
+
+    def generate_report(self, account_id: str, kind: str = 'daily') -> dict:
+        account_id = self.require(account_id)
+        kind = 'weekly' if kind == 'weekly' else 'daily'
+        cfg = accounts.get_settings(account_id)
+        listener = self.listeners.get(account_id)
+        if listener and listener.active and cfg.get('agent_backend') != 'none':
+            res = listener.generate_report_now(kind)
+            if res == 'busy':
+                raise Conflict('上一份工作报告正在生成中，请稍候')
+            if res == 'started':
+                return {'mode': 'async'}
+        st = self.storage(account_id)
+        my_uid = LarkAuth(account_id).user_id
+        ctx = reports.collect_report_context(st, cfg, my_user_id=my_uid, kind=kind)
+        md = reports.build_fallback_report(ctx['title'], ctx['evidence'])
+        row = st.report_add(
+            kind=ctx['kind'],
+            period_key=ctx['period_key'],
+            title=ctx['title'],
+            content=md,
+            evidence=ctx['evidence'],
+        )
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return {'mode': 'sync', 'report': _serialize_report(row, names)}
+
+    def update_report(self, account_id: str, report_id: int, title: str = None, content: str = None) -> dict:
+        account_id = self.require(account_id)
+        if title is not None:
+            title = title.strip()
+            if not title:
+                raise ValueError('报告标题不能为空')
+        st = self.storage(account_id)
+        row = st.report_update(report_id, title=title, content=content)
+        if not row:
+            raise NotFound(f'没有这份工作报告: {report_id}')
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return _serialize_report(row, names)
+
+    def send_report(self, account_id: str, report_id: int, chat_id: str, content: str = None) -> dict:
+        account_id = self.require(account_id)
+        st = self.storage(account_id)
+        row = st.report_get(report_id)
+        if not row:
+            raise NotFound(f'没有这份工作报告: {report_id}')
+        md = content if content is not None else (row.content or '')
+        if not md.strip():
+            raise ValueError('报告内容不能为空')
+        if content is not None and content != row.content:
+            st.report_update(report_id, content=md)
+        from ..proto.compose import plain_markdown
+        try:
+            client = self.api_client(account_id)
+            msg_id = client.send(chat_id, markdown=md)
+            if not msg_id:
+                raise ValueError('发送失败，未能确认消息已发出')
+        except Exception as e:
+            st.send_failure_add(chat_id, str(e), content_preview=md[:200], source='report')
+            raise
+        st.save_sent(msg_id, chat_id, plain_markdown(md), client.auth.user_id, msg_type=2, msg_type_name='POST')
+        st.report_mark_sent(report_id, chat_id, msg_id)
+        listener = self.listeners.get(account_id)
+        if listener and listener.active:
+            listener.notify_human_send(chat_id)
+        updated = st.report_get(report_id)
+        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        return {'ok': True, 'msg_id': msg_id, 'report': _serialize_report(updated, names)}
+
+    def delete_report(self, account_id: str, report_id: int) -> dict:
+        account_id = self.require(account_id)
+        if not self.storage(account_id).report_delete(report_id):
+            raise NotFound(f'没有这份工作报告: {report_id}')
         return {'ok': True}
 
     # ---------- 数据 ----------
@@ -587,10 +1092,51 @@ class Manager:
         st = self.storage(account_id)
         counts = st.message_counts()
         days = st.daily_counts(7)
-        names = {c.chat_id: c.name for c in st.list_chats(limit=1000)}
+        chat_rows = st.list_chats(limit=1000)
+        names = {c.chat_id: c.name for c in chat_rows}
+        now = int(time.time())
+        since_7d = now - 7 * 86400
+        since_24h = now - 86400
+
+        listener = self.listeners.get(account_id)
+        raw_live = listener.live_status() if listener else {'busy': 0, 'queued': 0, 'coalescing': 0, 'stuck': 0, 'active': [], 'loop_blocks': []}
+        live = {
+            **raw_live,
+            'loop_blocks': [
+                {**b, 'chat_name': names.get(b.get('chat_id')) or b.get('chat_id') or ''}
+                for b in (raw_live.get('loop_blocks') or [])
+            ],
+        }
+
+        cfg = accounts.get_settings(account_id)
+        triggers = cfg.get('triggers') or {}
+        run_stats = st.agent_run_stats(since_7d)
+        failures_7d = st.send_failures_list(since_ts=since_7d, limit=500)
+        missed = st.suspected_missed_messages(
+            since_ts=since_24h,
+            exclude_chats=triggers.get('exclude_chats'),
+            include_chats=triggers.get('include_chats'),
+        )
+        pending_drafts = st.draft_list(status='pending', limit=50)
+        draft_count = st.draft_pending_count()
+        todo_counts = st.todo_counts()
+        active_takeovers = st.takeover_active_map(now=now)
+        takeovers = [
+            {
+                'chat_id': cid,
+                'chat': names.get(cid) or cid,
+                'paused': True,
+                'paused_until': int(info['paused_until']),
+                'remaining_sec': int(info['remaining_sec']),
+                'reason': info.get('reason') or '',
+            }
+            for cid, info in active_takeovers.items()
+        ]
+        pending_count = max(int(live.get('busy', 0)) + int(live.get('queued', 0)), len(st.pending_all()))
+
         return {
             'counts': {'in': counts.get('in', 0), 'out': counts.get('out', 0)},
-            'chats': len(st.list_chats(limit=1000)),
+            'chats': len(chat_rows),
             'sessions': [{
                 'key': s.session_key, 'chat_id': s.chat_id, 'anchor': s.anchor, 'started': bool(s.started),
                 'msg_count': s.msg_count,
@@ -602,6 +1148,26 @@ class Manager:
                 'content': (m.content or '')[:200],
             } for m in st.recent_messages(limit=12)],
             'days': days,
+            'metrics': {
+                'pending_count': pending_count,
+                'coalescing_count': int(live.get('coalescing', 0)),
+                'draft_count': draft_count,
+                'avg_duration_ms': int(run_stats.get('avg_duration_ms', 0)),
+                'p95_duration_ms': int(run_stats.get('p95_duration_ms', 0)),
+                'send_failures_7d': len(failures_7d),
+                'missed_count': len(missed),
+                'skipped_human_7d': int(run_stats.get('skipped_human', 0)),
+                'skipped_loop_7d': int(run_stats.get('skipped_loop', 0)),
+                'todo_open': int(todo_counts.get('open', 0)),
+                'todo_pending': int(todo_counts.get('pending_confirm', 0)),
+                'todo_overdue': int(todo_counts.get('overdue', 0)),
+            },
+            'live': live,
+            'send_failures': [_serialize_failure(r, names) for r in failures_7d[:15]],
+            'missed': missed,
+            'drafts': [_serialize_draft(d, names) for d in pending_drafts],
+            'latest_briefing': _serialize_briefing(st.briefing_latest()),
+            'takeovers': takeovers,
         }
 
     def _agent_enabled(self, triggers: dict, chat_id: str) -> bool:
@@ -615,12 +1181,28 @@ class Manager:
         triggers = accounts.get_settings(account_id)['triggers']
         st = self.storage(account_id)
         prompts = st.chat_prompts_map()
+        active_takeovers = st.takeover_active_map()
+        chat_projects = {}
+        for pr in memory.list_projects(account_id):
+            for cid in pr.get('chats') or []:
+                chat_projects.setdefault(str(cid), []).append(pr['id'])
+        draft_counts = {}
+        for d in st.draft_list(status='pending', limit=500):
+            draft_counts[d.chat_id] = draft_counts.get(d.chat_id, 0) + 1
         out = st.chat_summaries(me=me)
         for c in out:
-            kind, ident = ('user', c['peer_id']) if c['chat_type'] == 1 and c['peer_id'] else ('chat', c['chat_id'])
+            cid = c['chat_id']
+            kind, ident = ('user', c['peer_id']) if c['chat_type'] == 1 and c['peer_id'] else ('chat', cid)
             c['avatar'] = f'/api/accounts/{account_id}/avatars/{kind}/{ident}'
-            c['agent_enabled'] = self._agent_enabled(triggers, c['chat_id'])
-            c['has_prompt'] = bool(prompts.get(c['chat_id']))
+            c['agent_enabled'] = self._agent_enabled(triggers, cid)
+            c['has_prompt'] = bool(prompts.get(cid))
+            tk = active_takeovers.get(cid)
+            c['takeover'] = (
+                {'paused': True, 'paused_until': int(tk['paused_until']), 'remaining_sec': int(tk['remaining_sec']), 'reason': tk.get('reason') or ''}
+                if tk else {'paused': False, 'paused_until': 0, 'remaining_sec': 0, 'reason': ''}
+            )
+            c['project_ids'] = chat_projects.get(cid, [])
+            c['pending_drafts'] = draft_counts.get(cid, 0)
         return out
 
     def chat_prompt(self, account_id: str, chat_id: str) -> dict:
@@ -700,7 +1282,7 @@ class Manager:
         now = time.time()
         cached = self._update_cache.get('v')
         if not refresh and cached and now - cached[0] < 600:
-            return cached[1]
+            return {**cached[1], 'self_update': self.updater.snapshot()}
         repo_url = f'https://github.com/{__update_repo__}'
         releases_url = f'{repo_url}/releases'
         base = {
@@ -733,7 +1315,7 @@ class Manager:
             if r.status_code == 404:
                 base['error'] = '暂无已发布的 Release 版本'
                 self._update_cache['v'] = (now, base)
-                return base
+                return {**base, 'self_update': self.updater.snapshot()}
             r.raise_for_status()
             data = r.json() or {}
             tag = str(data.get('tag_name') or '').strip()
@@ -750,10 +1332,30 @@ class Manager:
                 'published_at': str(data.get('published_at') or ''),
             }
             self._update_cache['v'] = (now, res)
-            return res
+            return {**res, 'self_update': self.updater.snapshot()}
         except Exception as e:
             base['error'] = f'检查更新失败: {e}'
-            return base
+            return {**base, 'self_update': self.updater.snapshot()}
+
+    def start_update_download(self) -> dict:
+        cached = self._update_cache.get('v')
+        info = cached[1] if cached else {}
+        if not info.get('download_url'):
+            info = self.check_update(refresh=False)
+        download_url = (info.get('download_url') or '').strip()
+        asset_name = (info.get('asset_name') or '').strip()
+        latest = (info.get('latest') or '').strip()
+        if not download_url:
+            raise ValueError(info.get('error') or '当前没有可下载的 Windows 更新包')
+        if not asset_name:
+            asset_name = download_url.rsplit('/', 1)[-1]
+        return self.updater.start_download(download_url, asset_name, latest)
+
+    def update_status(self) -> dict:
+        return self.updater.snapshot()
+
+    def apply_update(self) -> dict:
+        return self.updater.apply_update()
 
     def meta(self) -> dict:
         from .. import __app_version__, __version__

@@ -5,6 +5,11 @@ from pydantic import BaseModel, Field
 
 IdList = Field(default_factory=list, max_length=200)
 Region = Literal['feishu', 'lark']
+MemoryScope = Literal['personal', 'chat', 'project']
+TakeoverMode = Literal['auto', 'human_first', 'assist']
+TodoRole = Literal['assigned_to_me', 'my_commitment', 'follow_up']
+TodoPriority = Literal['high', 'medium', 'low']
+TodoStatus = Literal['pending_confirm', 'open', 'snoozed', 'done', 'ignored']
 
 
 class AccountCreate(BaseModel):
@@ -57,6 +62,28 @@ class SettingsIn(BaseModel):
     deny_reply: str = Field('', max_length=500)           # 不在「只处理这些发送者」里的人触发时回的话
     memory_enabled: bool = False
     memory_review_at: str = Field('00:00', pattern=r'^(([01]\d|2[0-3]):[0-5]\d)?$')   # 每日回顾时间,空 = 不回顾
+    # 消息合并
+    coalesce_seconds: int = Field(5, ge=0, le=60)
+    coalesce_max_seconds: int = Field(20, ge=0, le=300)
+    # 人工接管与回复前检查
+    takeover_mode: TakeoverMode = 'human_first'
+    takeover_pause_minutes: int = Field(10, ge=0, le=1440)
+    pre_reply_human_check: bool = True
+    # 防 AI 互相无限回复
+    anti_loop_enabled: bool = True
+    anti_loop_max_turns: int = Field(3, ge=1, le=20)
+    anti_loop_window_seconds: int = Field(300, ge=30, le=3600)
+    anti_loop_cooldown_seconds: int = Field(600, ge=30, le=86400)
+    anti_loop_chat_max_replies: int = Field(12, ge=2, le=100)
+    anti_loop_ai_markers: List[str] = Field(default_factory=lambda: ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', '🤖'], max_length=50)
+    # Agent 执行卡住判定阈值(秒)
+    stuck_threshold_seconds: int = Field(180, ge=30, le=7200)
+    # 自动日报/周报
+    daily_report_at: str = Field('', pattern=r'^(([01]\d|2[0-3]):[0-5]\d)?$')
+    weekly_report_day: int = Field(4, ge=0, le=6)
+    weekly_report_at: str = Field('', pattern=r'^(([01]\d|2[0-3]):[0-5]\d)?$')
+    report_send_self: bool = True
+    report_git_repos: List[str] = Field(default_factory=list, max_length=30)
     triggers: TriggersIn = Field(default_factory=TriggersIn)
 
 
@@ -81,8 +108,85 @@ class ResetIn(BaseModel):
     anchor: str = Field('', max_length=64)
 
 
+class SessionInterruptIn(BaseModel):
+    session_key: str = Field(..., min_length=1, max_length=120)
+
+
 class MemoryIn(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
+    scope: MemoryScope = 'personal'
+    target: str = Field('', max_length=64)
+
+
+class ProjectCreateIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    description: str = Field('', max_length=300)
+    chats: List[str] = Field(default_factory=list, max_length=200)
+
+
+class ProjectUpdateIn(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=60)
+    description: Optional[str] = Field(None, max_length=300)
+    chats: Optional[List[str]] = Field(None, max_length=200)
+
+
+class ChatProjectsIn(BaseModel):
+    project_ids: List[str] = Field(default_factory=list, max_length=50)
+
+
+class TakeoverPauseIn(BaseModel):
+    pause_minutes: int = Field(0, ge=0, le=1440)
+    reason: str = Field('', max_length=200)
+
+
+class DraftUpdateIn(BaseModel):
+    content: str = Field(..., min_length=1, max_length=10000)
+
+
+class DraftSendIn(BaseModel):
+    content: Optional[str] = Field(None, min_length=1, max_length=10000)
+
+
+class MissedDismissIn(BaseModel):
+    msg_id: str = Field(..., min_length=1, max_length=64)
+    chat_id: str = Field('', max_length=64)
+
+
+class TodoCreateIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=256)
+    detail: str = Field('', max_length=4000)
+    source_chat_id: str = Field('', max_length=64)
+    source_chat_name: str = Field('', max_length=256)
+    source_sender: str = Field('', max_length=256)
+    role: TodoRole = 'assigned_to_me'
+    priority: TodoPriority = 'medium'
+    due_text: str = Field('', max_length=64)
+    due_at: int = Field(0, ge=0)
+    status: TodoStatus = 'open'
+
+
+class TodoUpdateIn(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=256)
+    detail: Optional[str] = Field(None, max_length=4000)
+    role: Optional[TodoRole] = None
+    priority: Optional[TodoPriority] = None
+    due_text: Optional[str] = Field(None, max_length=64)
+    due_at: Optional[int] = Field(None, ge=0)
+    status: Optional[TodoStatus] = None
+
+
+class ReportGenerateIn(BaseModel):
+    kind: Literal['daily', 'weekly'] = 'daily'
+
+
+class ReportUpdateIn(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=256)
+    content: Optional[str] = Field(None, max_length=50000)
+
+
+class ReportSendIn(BaseModel):
+    chat_id: str = Field(..., min_length=1, max_length=64)
+    content: Optional[str] = Field(None, max_length=50000)
 
 
 class LoginIn(BaseModel):

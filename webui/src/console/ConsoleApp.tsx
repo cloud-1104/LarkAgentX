@@ -1,22 +1,26 @@
-import { ChevronDown, Download, ExternalLink, Loader2, Plus, RefreshCw, Users } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Download, ExternalLink, Loader2, Plus, RefreshCw, RotateCw, Users } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { type UpdateInfo, api } from '../api'
+import { type SelfUpdateState, type UpdateInfo, api } from '../api'
 import { Mark } from '../Logo'
 import { NavPills } from '../NavPills'
 import { Link, navigate } from '../router'
 import { ConsoleProvider, ThemeToggle, useConsole } from '../store'
-import { AccountAvatar, Button, Dialog, Empty, GithubIcon, MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger, REPO_URL, StateDot, btn, cn, stateLabel } from '../ui'
+import { AccountAvatar, Button, Dialog, Empty, GithubIcon, MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger, REPO_URL, StateDot, attempt, btn, cn, stateLabel, toast } from '../ui'
 import { Accounts } from './Accounts'
 import { Chats } from './Chats'
 import { LoginPanel } from './Login'
 import { Logs } from './Logs'
 import { MemoryPage } from './Memory'
 import { Overview } from './Overview'
+import { ReportsPage } from './Reports'
 import { SettingsPage } from './Settings'
+import { TodosPage } from './Todos'
 
 const TABS = [
   { id: 'overview', label: '概览' },
   { id: 'chats', label: '聊天记录' },
+  { id: 'todos', label: '待办' },
+  { id: 'reports', label: '日报' },
   { id: 'memory', label: '记忆' },
   { id: 'settings', label: '设置' },
   { id: 'logs', label: '日志' },
@@ -86,7 +90,7 @@ function renderInline(text: string) {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
   return parts.map((p, i) => {
     if (p.startsWith('**') && p.endsWith('**')) return <strong key={i} className="font-semibold text-fg-1">{p.slice(2, -2)}</strong>
-    if (p.startsWith('`') && p.endsWith('`')) return <code key={i} className="rounded bg-fill-3 px-1 py-0.5 font-mono text-[0.9em] text-fg-1">{p.slice(1, -1)}</code>
+    if (p.startsWith('`') && p.endsWith('`')) return <code key={i} className="rounded-xs bg-fill-3 px-1 py-0.5 font-mono text-[0.9em] text-fg-1">{p.slice(1, -1)}</code>
     return <span key={i}>{p}</span>
   })
 }
@@ -115,19 +119,29 @@ function ReleaseNotes({ text }: { text: string }) {
   )
 }
 
+function fmtMB(bytes: number) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 function Shell({ path }: { path: string }) {
   const { accounts, meta, loaded, error, refresh } = useConsole()
   const route = parse(path)
   const [adding, setAdding] = useState(false)
   const [updateOpen, setUpdateOpen] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null)
+  const [selfUpdate, setSelfUpdate] = useState<SelfUpdateState | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [startingDownload, setStartingDownload] = useState(false)
+  const [applyingUpdate, setApplyingUpdate] = useState(false)
   const account = accounts.find((a) => a.id === route.id)
 
   const checkUpdate = (force = false) => {
     setCheckingUpdate(true)
     api<UpdateInfo>('GET', `/update${force ? '?refresh=1' : ''}`)
-      .then(setUpdateInfo)
+      .then((info) => {
+        setUpdateInfo(info)
+        if (info.self_update) setSelfUpdate(info.self_update)
+      })
       .catch(() => {})
       .finally(() => setCheckingUpdate(false))
   }
@@ -135,6 +149,45 @@ function Shell({ path }: { path: string }) {
   useEffect(() => {
     checkUpdate(false)
   }, [])
+
+  // 下载更新中时每 600ms 轮询下载进度
+  useEffect(() => {
+    if (selfUpdate?.state !== 'downloading') return
+    let active = true
+    const t = setInterval(() => {
+      api<SelfUpdateState>('GET', '/update/status')
+        .then((st) => {
+          if (active) setSelfUpdate(st)
+        })
+        .catch(() => {})
+    }, 600)
+    return () => {
+      active = false
+      clearInterval(t)
+    }
+  }, [selfUpdate?.state])
+
+  const startDownload = () => attempt(async () => {
+    setStartingDownload(true)
+    try {
+      const st = await api<SelfUpdateState>('POST', '/update/download')
+      setSelfUpdate(st)
+    } finally {
+      setStartingDownload(false)
+    }
+  })
+
+  const applyUpdate = () => attempt(async () => {
+    setApplyingUpdate(true)
+    try {
+      await api('POST', '/update/apply')
+      setSelfUpdate((cur) => (cur ? { ...cur, state: 'applying' } : cur))
+      toast('正在退出并启动新版…')
+    } catch (e) {
+      setApplyingUpdate(false)
+      throw e
+    }
+  })
 
   // /console 是入口: 一个账号直接进它,多个进列表;链接里的账号不存在就回列表
   useEffect(() => {
@@ -179,11 +232,16 @@ function Shell({ path }: { path: string }) {
     page = <Accounts onAdd={() => setAdding(true)} />
   } else if (account) {
     if (route.tab === 'chats') page = <Chats key={account.id} account={account} chatId={route.chat} />
+    else if (route.tab === 'todos') page = <TodosPage key={account.id} account={account} />
+    else if (route.tab === 'reports') page = <ReportsPage key={account.id} account={account} />
     else if (route.tab === 'settings') page = <SettingsPage key={account.id} account={account} />
     else if (route.tab === 'memory') page = <MemoryPage key={account.id} account={account} />
     else if (route.tab === 'logs') page = <Logs key={account.id} account={account} />
     else page = <Overview key={account.id} account={account} />
   }
+
+  const su = selfUpdate ?? updateInfo?.self_update ?? null
+  const canSelfUpdate = Boolean(updateInfo?.has_update && su?.supported)
 
   return (
     <div className="relative flex h-dvh flex-col overflow-hidden bg-surface-1">
@@ -198,21 +256,33 @@ function Shell({ path }: { path: string }) {
             <AccountMenu currentId={route.id} tab={route.tab} onAdd={() => setAdding(true)} />
           </>
         )}
-        <div className="absolute left-1/2 hidden -translate-x-1/2 min-[960px]:block">{nav}</div>
+        <div className="absolute left-1/2 hidden -translate-x-1/2 min-[1060px]:block">{nav}</div>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {(meta?.app_version || meta?.version) && (
             <button
               type="button"
               onClick={() => { setUpdateOpen(true); if (!updateInfo) checkUpdate(false) }}
-              title={updateInfo?.has_update ? `发现新版本 v${updateInfo.latest}，点击查看` : '点击检查更新'}
+              title={
+                su?.state === 'ready'
+                  ? `新版 v${su.version || updateInfo?.latest} 已就绪，点击重启更新`
+                  : updateInfo?.has_update
+                    ? `发现新版本 v${updateInfo.latest}，点击查看`
+                    : '点击检查更新'
+              }
               className={cn(
                 'press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-caption tabular',
-                updateInfo?.has_update
-                  ? 'bg-accent-soft text-accent hover:bg-accent-soft/80'
-                  : 'bg-fill-2 text-fg-3 hover:bg-fill-3 hover:text-fg-1',
+                su?.state === 'ready'
+                  ? 'bg-success-soft text-success hover:bg-success-soft/80'
+                  : updateInfo?.has_update
+                    ? 'bg-accent-soft text-accent hover:bg-accent-soft/80'
+                    : 'bg-fill-2 text-fg-3 hover:bg-fill-3 hover:text-fg-1',
               )}
             >
-              {updateInfo?.has_update && <span className="size-1.5 rounded-full bg-accent" aria-hidden="true" />}
+              {su?.state === 'ready' ? (
+                <span className="size-1.5 rounded-full bg-success" aria-hidden="true" />
+              ) : updateInfo?.has_update ? (
+                <span className="size-1.5 rounded-full bg-accent" aria-hidden="true" />
+              ) : null}
               v{meta?.app_version || meta?.version}
             </button>
           )}
@@ -222,7 +292,7 @@ function Shell({ path }: { path: string }) {
           <ThemeToggle />
         </div>
       </header>
-      {account && <div className={cn('scrollbar-none shrink-0 overflow-x-auto px-3 pb-2 min-[960px]:hidden')}>{nav}</div>}
+      {account && <div className={cn('scrollbar-none shrink-0 overflow-x-auto px-3 pb-2 min-[1060px]:hidden')}>{nav}</div>}
       <main className="relative mx-2 mb-2 min-h-0 flex-1 overflow-hidden rounded-lg bg-bg shadow-raised">{page}</main>
       <Dialog open={adding} onClose={() => setAdding(false)} title="添加账号">
         {adding && <LoginPanel onDone={finishAdd} />}
@@ -244,13 +314,53 @@ function Shell({ path }: { path: string }) {
           {updateInfo?.error && (
             <p className="rounded-sm bg-warning-soft px-3.5 py-2.5 text-caption text-warning">{updateInfo.error}</p>
           )}
+          {canSelfUpdate && su && su.state !== 'idle' && (
+            <div className="rounded-md bg-fill-2 px-4 py-3">
+              {su.state === 'downloading' && (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2 text-caption">
+                    <span className="truncate font-medium text-fg-1">正在下载 {su.asset_name || updateInfo?.asset_name || '更新包'}</span>
+                    <span className="tabular shrink-0 font-mono text-fg-2">
+                      {su.total_bytes > 0
+                        ? `${fmtMB(su.downloaded_bytes)} / ${fmtMB(su.total_bytes)} · ${su.percent}%`
+                        : `${fmtMB(su.downloaded_bytes)}`}
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-fill-3">
+                    <div
+                      className="h-full rounded-full bg-accent transition-[width] duration-300"
+                      style={{ width: `${su.total_bytes > 0 ? Math.max(3, Math.min(100, su.percent)) : 35}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {su.state === 'ready' && (
+                <div className="flex items-center gap-2 text-small text-success">
+                  <CheckCircle2 className="size-4 shrink-0" />
+                  <span>
+                    新版 {su.version ? `v${su.version}` : ''} 已下载完成
+                    {su.total_bytes > 0 ? `（${fmtMB(su.total_bytes)}）` : ''}，点击「退出并启动新版」即可完成替换。
+                  </span>
+                </div>
+              )}
+              {su.state === 'applying' && (
+                <div className="flex items-center gap-2 text-small text-accent">
+                  <Loader2 className="spin size-4 shrink-0" />
+                  <span>正在退出当前程序并启动新版，请稍候…</span>
+                </div>
+              )}
+              {su.state === 'error' && (
+                <div className="text-caption text-danger">{su.error || '更新包下载失败，请重试或通过浏览器手动下载。'}</div>
+              )}
+            </div>
+          )}
           {updateInfo?.notes && (
             <div className="max-h-[55vh] min-h-56 overflow-y-auto rounded-md bg-fill-2 px-5 py-4">
               <ReleaseNotes text={updateInfo.notes} />
             </div>
           )}
           <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
-            <Button type="button" variant="ghost" disabled={checkingUpdate} onClick={() => checkUpdate(true)} className="mr-auto">
+            <Button type="button" variant="ghost" disabled={checkingUpdate || su?.state === 'downloading' || su?.state === 'applying'} onClick={() => checkUpdate(true)} className="mr-auto">
               {checkingUpdate ? <Loader2 className="spin size-3.5" /> : <RefreshCw className="size-3.5" />}
               重新检查
             </Button>
@@ -264,15 +374,50 @@ function Shell({ path }: { path: string }) {
               Releases
             </a>
             {updateInfo?.has_update && (
-              <a
-                href={updateInfo.download_url || updateInfo.url}
-                target="_blank"
-                rel="noreferrer"
-                className={btn('primary', 'md')}
-              >
-                <Download className="size-3.5" />
-                下载新版
-              </a>
+              canSelfUpdate && su ? (
+                <>
+                  <a
+                    href={updateInfo.download_url || updateInfo.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={btn('secondary', 'md')}
+                  >
+                    <Download className="size-3.5" />
+                    浏览器下载
+                  </a>
+                  {su.state === 'ready' ? (
+                    <Button type="button" variant="primary" disabled={applyingUpdate} onClick={() => void applyUpdate()}>
+                      {applyingUpdate ? <Loader2 className="spin size-3.5" /> : <RotateCw className="size-3.5" />}
+                      退出并启动新版
+                    </Button>
+                  ) : su.state === 'applying' ? (
+                    <Button type="button" variant="primary" disabled>
+                      <Loader2 className="spin size-3.5" />
+                      正在退出并启动新版…
+                    </Button>
+                  ) : su.state === 'downloading' ? (
+                    <Button type="button" variant="primary" disabled>
+                      <Loader2 className="spin size-3.5" />
+                      下载中 {su.percent}%
+                    </Button>
+                  ) : (
+                    <Button type="button" variant="primary" disabled={startingDownload} onClick={() => void startDownload()}>
+                      {startingDownload ? <Loader2 className="spin size-3.5" /> : <Download className="size-3.5" />}
+                      {su.state === 'error' ? '重新下载' : '下载更新'}
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <a
+                  href={updateInfo.download_url || updateInfo.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={btn('primary', 'md')}
+                >
+                  <Download className="size-3.5" />
+                  下载新版
+                </a>
+              )
             )}
           </div>
         </div>

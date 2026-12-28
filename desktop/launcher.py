@@ -325,9 +325,24 @@ def _run_app(is_autostart: bool, open_browser: bool):
         import uvicorn
         from larkx.web.app import create_app, resolve_token
 
-        app = create_app(token=resolve_token(), autostart=True)
+        state_refs = {'server': None, 'icon': None, 'exiting': False}
+
+        def on_exit():
+            state_refs['exiting'] = True
+            srv = state_refs['server']
+            if srv is not None:
+                srv.should_exit = True
+            ic = state_refs['icon']
+            if ic is not None:
+                try:
+                    ic.stop()
+                except Exception:
+                    pass
+
+        app = create_app(token=resolve_token(), autostart=True, on_exit=on_exit)
         config = uvicorn.Config(app, host=HOST, port=PORT, log_level='warning', log_config=None)
         server = uvicorn.Server(config)
+        state_refs['server'] = server
         server_err = []
 
         def serve():
@@ -382,7 +397,9 @@ def _run_app(is_autostart: bool, open_browser: bool):
                 pystray.MenuItem('退出 LarkAgentX', on_quit),
             )
             icon = pystray.Icon(APP_NAME, _load_tray_image(), f'{APP_NAME} ({CONSOLE_URL})', menu)
-            icon.run()
+            state_refs['icon'] = icon
+            if not state_refs['exiting']:
+                icon.run()
         except Exception:
             traceback.print_exc(file=log_f)
             while t.is_alive():

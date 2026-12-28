@@ -11,7 +11,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from . import accounts, media, memory, tasks
+from . import accounts, media, memory, reports, tasks
 from .agent import AgentDispatcher, get_backend
 from .agent.dispatcher import is_stale
 from .auth import AuthExpired, LarkAuth
@@ -68,7 +68,38 @@ class Listener:
         return self.state in self.ACTIVE
 
     def stats(self) -> dict:
-        return self.dispatcher.stats() if self.dispatcher else {'busy': 0, 'queued': 0}
+        return self.dispatcher.stats() if self.dispatcher else {'busy': 0, 'queued': 0, 'coalescing': 0, 'stuck': 0}
+
+    def live_status(self) -> dict:
+        if self.dispatcher:
+            return self.dispatcher.live_status()
+        return {'busy': 0, 'queued': 0, 'coalescing': 0, 'stuck': 0, 'active': [], 'loop_blocks': []}
+
+    def interrupt_session(self, session_key: str) -> dict:
+        if not self.dispatcher:
+            return {'stopped': False, 'dropped_coalesced': 0}
+        if self.client and self.client._loop_started:
+            return asyncio.run_coroutine_threadsafe(
+                self._interrupt_in_loop(session_key), self.client.loop
+            ).result(timeout=10)
+        return self.dispatcher.interrupt_session(session_key)
+
+    async def _interrupt_in_loop(self, session_key: str) -> dict:
+        return self.dispatcher.interrupt_session(session_key)
+
+    def notify_human_send(self, chat_id: str, anchor: str = '', ts: int = None):
+        if self.dispatcher and self.client and self.client._loop_started:
+            asyncio.run_coroutine_threadsafe(
+                self._notify_human_in_loop(chat_id, anchor, ts), self.client.loop
+            )
+
+    async def _notify_human_in_loop(self, chat_id: str, anchor: str = '', ts: int = None):
+        if self.dispatcher:
+            self.dispatcher.notify_human_reply(chat_id, anchor=anchor, ts=ts)
+
+    def reset_loop_guard(self, chat_id: str):
+        if self.dispatcher:
+            self.dispatcher.loop_guard.reset_chat(chat_id)
 
     def _set(self, state: str, error: str=''):
         self.state, self.error = state, error
@@ -127,6 +158,18 @@ class Listener:
             return ''
         return asyncio.run_coroutine_threadsafe(self._run_review(), self.client.loop).result(timeout=30)
 
+    def generate_report_now(self, kind: str = 'daily') -> str:
+        """触发异步生成工作日报/周报。返回 'started' / 'busy' / ''。"""
+        if not (self.active and self.dispatcher and self.client and self.client._loop_started):
+            return ''
+        return asyncio.run_coroutine_threadsafe(self._run_report(kind, notify_self=False), self.client.loop).result(timeout=30)
+
+    def extract_todos_now(self) -> str:
+        """触发从近期 48 小时聊天记录自动提取待办。返回 'started' / 'busy' / 'empty' / ''。"""
+        if not (self.active and self.dispatcher and self.client and self.client._loop_started):
+            return ''
+        return asyncio.run_coroutine_threadsafe(self._run_todo_extract(), self.client.loop).result(timeout=30)
+
     async def _run(self, auth: LarkAuth=None):
         lock = AccountLock(self.account_id)
         if not lock.acquire():
@@ -161,6 +204,7 @@ class Listener:
             self.dispatcher.denied = lambda msg: self._deny(msg, reply_fn)
             self.dispatcher.accepted = self._ack
             self.dispatcher.prepare = self._prepare_images
+            self.dispatcher.on_report_ready = self._notify_report_ready
         log = self.log
         name_cache = {}
 
@@ -206,6 +250,15 @@ class Listener:
                 stale = catchup and is_stale(msg)
                 if cfg.get('mark_read') and not is_own and msg.get('position') and not stale:
                     await asyncio.to_thread(client.mark_read, chat_id, msg['position'], [msg['msg_id']])
+                # 本人在非自聊会话发送的消息: 判定是否为本人人工回复(非 agent_sent), 触发人工接管
+                if is_own and not typed_in_self_chat and self.dispatcher and not catchup:
+                    mid = str(msg.get('msg_id') or '')
+                    is_agent_msg = mid in st.agent_sent_ids([mid])
+                    if not is_agent_msg and self.dispatcher.has_active_chat(chat_id):
+                        await asyncio.sleep(0.8)
+                        is_agent_msg = mid in st.agent_sent_ids([mid])
+                    if not is_agent_msg:
+                        self.dispatcher.notify_human_reply(chat_id, anchor=msg.get('anchor') or '', ts=msg.get('create_time') or int(time.time()))
                 if self.dispatcher and not stale:
                     await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=typed_in_self_chat)
             return saved
@@ -265,6 +318,8 @@ class Listener:
                 if self.dispatcher:
                     await self._run_due_tasks()
                     await self._maybe_review()
+                    await self._maybe_work_reports()
+                    await self._check_due_todos()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -305,15 +360,17 @@ class Listener:
         for task in self.storage.task_list():
             verdict = tasks.due(task, now)
             if verdict == 'expire':
+                self.storage.task_run_record_expired(task)
                 self.storage.task_remove(task.id)
                 self.log.info(f'定时任务 #{task.id} 已过期超过 1 小时,不再执行: {task.content[:40]}')
             elif verdict == 'run':
+                task_run_id = self.storage.task_run_start(task)
                 if task.kind == 'daily':
                     self.storage.task_reschedule(task.id, int(tasks.next_daily(task.daily_at, now).timestamp()))
                 else:
                     self.storage.task_remove(task.id)
                 self.log.info(f'定时任务 #{task.id} 到点: {task.content[:40]}')
-                await self.dispatcher.enqueue_task(task)
+                await self.dispatcher.enqueue_task(task, task_run_id=task_run_id)
 
     async def _maybe_review(self):
         """每日回顾:到了设定的时间、一小时内、今天还没做过。账号那会儿没在运行就跳过,不补。"""
@@ -331,15 +388,99 @@ class Listener:
             await self._run_review()
 
     async def _run_review(self) -> str:
-        transcript = memory.review_transcript(self.storage, int(time.time()) - 86400, self._auth.user_id)
+        since_ts = int(time.time()) - 86400
+        msgs = self.storage.messages_since(since_ts, memory.REVIEW_MAX_MESSAGES)
+        transcript = memory.review_transcript(self.storage, since_ts, self._auth.user_id)
         if not transcript:
             self.log.info('每日回顾: 最近 24 小时没有聊天,跳过')
             return 'empty'
-        if not await self.dispatcher.enqueue_review(transcript):
+        stats = {
+            'messages': len(msgs),
+            'chats': len({m.chat_id for m in msgs}),
+        }
+        if not await self.dispatcher.enqueue_review(transcript, stats=stats):
             self.log.info('每日回顾: 上一次还没结束,这次跳过')
             return 'busy'
-        self.log.info('开始每日回顾,整理长期记忆')
+        self.log.info('开始每日回顾,整理分层长期记忆并生成每日工作简报')
         return 'started'
+
+    async def _maybe_work_reports(self):
+        now = datetime.now()
+        meta = accounts.read_meta(self.account_id)
+        # 每日工作日报
+        daily_at = (self.cfg.get('daily_report_at') or '').strip()
+        if daily_at:
+            try:
+                due_at = datetime.combine(date.today(), datetime.strptime(daily_at, '%H:%M').time())
+                today_key = date.today().isoformat()
+                if due_at <= now < due_at + timedelta(hours=1) and meta.get('daily_report_last') != today_key:
+                    accounts.update_meta(self.account_id, daily_report_last=today_key)
+                    await self._run_report('daily', notify_self=bool(self.cfg.get('report_send_self', True)))
+            except ValueError:
+                pass
+        # 每周工作周报
+        weekly_at = (self.cfg.get('weekly_report_at') or '').strip()
+        weekly_day = int(self.cfg.get('weekly_report_day') if self.cfg.get('weekly_report_day') is not None else 4)
+        if weekly_at and now.weekday() == weekly_day:
+            try:
+                due_at = datetime.combine(date.today(), datetime.strptime(weekly_at, '%H:%M').time())
+                iso_year, iso_week, _ = now.isocalendar()
+                week_key = f'{iso_year}-W{iso_week:02d}'
+                if due_at <= now < due_at + timedelta(hours=1) and meta.get('weekly_report_last') != week_key:
+                    accounts.update_meta(self.account_id, weekly_report_last=week_key)
+                    await self._run_report('weekly', notify_self=bool(self.cfg.get('report_send_self', True)))
+            except ValueError:
+                pass
+
+    async def _run_report(self, kind: str = 'daily', notify_self: bool = False) -> str:
+        ctx = await asyncio.to_thread(
+            reports.collect_report_context, self.storage, self.cfg, self._auth.user_id, kind
+        )
+        prompt = reports.build_report_prompt(ctx['kind'], ctx['title'], ctx['context_text'])
+        if not await self.dispatcher.enqueue_report(
+            ctx['kind'], ctx['period_key'], ctx['title'], prompt, ctx['evidence'], notify_self=notify_self
+        ):
+            self.log.info(f'{ctx["title"]}: 上一次生成还没结束,跳过')
+            return 'busy'
+        self.log.info(f'开始生成 {ctx["title"]}')
+        return 'started'
+
+    async def _notify_report_ready(self, row):
+        """自动生成日报/周报后, 如果能找到「和自己的会话」, 先发给自己确认。"""
+        if not self.client:
+            return
+        self_chat_id = ''
+        for c in self.storage.list_chats(limit=100):
+            if c.chat_type == 1:
+                try:
+                    if await asyncio.to_thread(self.client.is_self_chat, c.chat_id):
+                        self_chat_id = c.chat_id
+                        break
+                except Exception:
+                    continue
+        if not self_chat_id:
+            return
+        text = f'📝 **{row.title}**（草稿已生成，请在控制台核对后再决定是否发群）\n\n{row.content}'
+        msg_id = await asyncio.to_thread(self.client.send, self_chat_id, markdown=text)
+        if msg_id:
+            self.storage.save_sent(msg_id, self_chat_id, text[:4000], self._auth.user_id, msg_type=2, msg_type_name='POST')
+            self.storage.mark_agent_sent(msg_id, self_chat_id)
+
+    async def _run_todo_extract(self) -> str:
+        transcript = memory.review_transcript(self.storage, int(time.time()) - 48 * 3600, self._auth.user_id)
+        if not transcript:
+            return 'empty'
+        if not await self.dispatcher.enqueue_todo_extract(transcript):
+            return 'busy'
+        self.log.info('开始从最近 48 小时聊天记录提取待办事项')
+        return 'started'
+
+    async def _check_due_todos(self):
+        due_items = self.storage.todo_due_unreminded()
+        for item in due_items:
+            self.storage.todo_mark_reminded(item.id)
+            src = f'（来自 {item.source_chat_name}）' if item.source_chat_name else ''
+            self.log.warning(f'⏰ 待办到期提醒 #{item.id}: {item.title}{src}')
 
     async def _deny(self, msg: dict, reply_fn):
         """名单外的人触发了 agent:回一句设置好的话。上一条刚回过同样的话就不再回,免得和对方的自动回复来回刷。"""

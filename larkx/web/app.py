@@ -59,8 +59,10 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
 
 
-def create_app(token: str = '', autostart: bool = True, manager: Manager = None) -> FastAPI:
+def create_app(token: str = '', autostart: bool = True, manager: Manager = None, on_exit=None) -> FastAPI:
     mgr = manager or Manager()
+    if on_exit is not None:
+        mgr.set_exit_callback(on_exit)
 
     @asynccontextmanager
     async def lifespan(app):

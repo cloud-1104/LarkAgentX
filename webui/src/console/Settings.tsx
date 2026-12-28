@@ -10,10 +10,49 @@ const SECTIONS = [
   { id: 'account', label: '账号' },
   { id: 'agent', label: 'Agent' },
   { id: 'reply', label: '回复方式' },
+  { id: 'guard', label: '协作与风控' },
   { id: 'triggers', label: '触发规则' },
   { id: 'memory', label: '长期记忆' },
+  { id: 'reports', label: '工作日报' },
   { id: 'danger', label: '危险操作' },
 ]
+
+const WEEKDAYS = [
+  { value: '0', label: '周一' },
+  { value: '1', label: '周二' },
+  { value: '2', label: '周三' },
+  { value: '3', label: '周四' },
+  { value: '4', label: '周五' },
+  { value: '5', label: '周六' },
+  { value: '6', label: '周日' },
+]
+
+function normalizeSettings(v: Settings): Settings {
+  return {
+    ...v,
+    allowed_dirs: v.allowed_dirs ?? [],
+    coalesce_seconds: v.coalesce_seconds ?? 5,
+    coalesce_max_seconds: v.coalesce_max_seconds ?? 20,
+    takeover_mode: v.takeover_mode ?? 'human_first',
+    takeover_pause_minutes: v.takeover_pause_minutes ?? 10,
+    pre_reply_human_check: v.pre_reply_human_check ?? true,
+    anti_loop_enabled: v.anti_loop_enabled ?? true,
+    anti_loop_max_turns: v.anti_loop_max_turns ?? 3,
+    anti_loop_window_seconds: v.anti_loop_window_seconds ?? 300,
+    anti_loop_cooldown_seconds: v.anti_loop_cooldown_seconds ?? 600,
+    anti_loop_chat_max_replies: v.anti_loop_chat_max_replies ?? 12,
+    anti_loop_ai_markers: v.anti_loop_ai_markers ?? ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', '🤖'],
+    stuck_threshold_seconds: v.stuck_threshold_seconds ?? 180,
+    daily_report_at: v.daily_report_at ?? '',
+    weekly_report_day: v.weekly_report_day ?? 4,
+    weekly_report_at: v.weekly_report_at ?? '',
+    report_send_self: v.report_send_self ?? true,
+    report_git_repos: v.report_git_repos ?? [],
+  }
+}
+
+const clamp = (n: number, min: number, max: number, fallback: number) =>
+  Number.isFinite(n) && n >= min ? Math.min(max, Math.round(n)) : Number.isFinite(n) && n > 0 ? min : fallback
 
 /** 名单里的人: 按名字搜索添加,显示头像和名字;也可以直接粘贴 user_id 回车 */
 function PeopleInput({ accountId, value, onChange }: { accountId: string; value: string[]; onChange: (v: string[]) => void }) {
@@ -239,7 +278,7 @@ function ModelPicker({ backend, installed, value, onChange }: { backend: string;
   )
 }
 
-function DirListInput({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+function DirListInput({ value, onChange, placeholder }: { value: string[]; onChange: (v: string[]) => void; placeholder?: string }) {
   const [draft, setDraft] = useState('')
   const add = () => {
     const dir = draft.trim()
@@ -259,7 +298,7 @@ function DirListInput({ value, onChange }: { value: string[]; onChange: (v: stri
               add()
             }
           }}
-          placeholder="输入允许访问的目录路径，回车或点添加"
+          placeholder={placeholder ?? '输入允许访问的目录路径，回车或点添加'}
           className="min-w-0 flex-1 font-mono text-small"
         />
         <Button type="button" size="md" variant="ghost" onClick={add} disabled={!draft.trim()} className="shrink-0 ring-1 ring-line-1 ring-inset">
@@ -310,7 +349,8 @@ export function SettingsPage({ account: a }: { account: Account }) {
 
   useEffect(() => {
     void attempt(async () => {
-      const v = await api<Settings>('GET', `/accounts/${enc(a.id)}/settings`)
+      const raw = await api<Settings>('GET', `/accounts/${enc(a.id)}/settings`)
+      const v = normalizeSettings(raw)
       setSaved(v)
       setS(v)
       const t = v.triggers
@@ -327,8 +367,21 @@ export function SettingsPage({ account: a }: { account: Account }) {
   const save = () => attempt(async () => {
     setSaving(true)
     try {
-      const r = await api<{ applied: boolean }>('PUT', `/accounts/${enc(a.id)}/settings`, s)
-      setSaved(s)
+      const payload: Settings = {
+        ...s,
+        coalesce_seconds: Math.max(0, Math.min(60, s.coalesce_seconds || 0)),
+        coalesce_max_seconds: Math.max(0, Math.min(300, s.coalesce_max_seconds || 0)),
+        takeover_pause_minutes: Math.max(0, Math.min(1440, s.takeover_pause_minutes || 0)),
+        anti_loop_max_turns: clamp(s.anti_loop_max_turns, 1, 20, 3),
+        anti_loop_window_seconds: clamp(s.anti_loop_window_seconds, 30, 3600, 300),
+        anti_loop_cooldown_seconds: clamp(s.anti_loop_cooldown_seconds, 30, 86400, 600),
+        anti_loop_chat_max_replies: clamp(s.anti_loop_chat_max_replies, 2, 100, 12),
+        stuck_threshold_seconds: clamp(s.stuck_threshold_seconds, 30, 7200, 180),
+        weekly_report_day: Math.max(0, Math.min(6, s.weekly_report_day || 0)),
+      }
+      const r = await api<{ applied: boolean }>('PUT', `/accounts/${enc(a.id)}/settings`, payload)
+      setS(payload)
+      setSaved(payload)
       await refresh()
       toast(r.applied ? '已保存，对运行中的账号立即生效' : '已保存')
     } finally {
@@ -407,18 +460,36 @@ export function SettingsPage({ account: a }: { account: Account }) {
                   )
                 })}
               </div>
+              <Field label="模型（可选）" hint="点击「获取」拉取当前后端可用模型，也可手动输入。">
+                <ModelPicker
+                  backend={s.agent_backend}
+                  installed={Boolean(meta?.backends.find((b) => b.id === s.agent_backend)?.installed)}
+                  value={s.agent_model}
+                  onChange={(v) => set('agent_model', v)}
+                />
+              </Field>
               <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="模型（可选）" hint="点击「获取」拉取当前后端可用模型，也可手动输入。">
-                  <ModelPicker
-                    backend={s.agent_backend}
-                    installed={Boolean(meta?.backends.find((b) => b.id === s.agent_backend)?.installed)}
-                    value={s.agent_model}
-                    onChange={(v) => set('agent_model', v)}
-                  />
-                </Field>
                 <Field label="单次超时（可选）" hint="超过这个时间还没处理完，就结束这次处理。留空表示不限。">
                   <div className="relative">
                     <Input type="number" min={0} max={86400} value={s.agent_timeout || ''} onChange={(e) => set('agent_timeout', parseInt(e.target.value, 10) || 0)} placeholder="不限" className="pr-8" />
+                    <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
+                  </div>
+                </Field>
+                <Field label="Agent 卡住提醒阈值" hint="单个任务执行超过此时长时，概览页会标红提示「可能已卡住」（30–7200 秒，默认 180 秒）。">
+                  <div className="relative">
+                    <Input
+                      type="number"
+                      min={30}
+                      max={7200}
+                      value={s.stuck_threshold_seconds || ''}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        set('stuck_threshold_seconds', Number.isNaN(n) ? 0 : n)
+                      }}
+                      onBlur={() => set('stuck_threshold_seconds', clamp(s.stuck_threshold_seconds, 30, 7200, 180))}
+                      placeholder="180"
+                      className="pr-8"
+                    />
                     <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
                   </div>
                 </Field>
@@ -496,6 +567,194 @@ export function SettingsPage({ account: a }: { account: Account }) {
             </Card>
           </Section>
 
+          <Section id="guard" title="协作与风控" note="控制连续消息合并、本人人工接管与草稿审核，以及防止多个 AI 机器人无限互聊。">
+            <Card className="px-5 py-2">
+              <div className="divide-y divide-line-1">
+                <div className="py-3.5">
+                  <div className="mb-2">
+                    <div className="text-body font-medium">消息合并处理</div>
+                    <div className="text-caption text-fg-3">同一人短时间内连发多条消息时，合并为一条上下文交给 Agent，避免拆碎回复。</div>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label="合并等待时长" hint="0 表示关闭，默认 5 秒（0–60 秒）。">
+                      <div className="relative">
+                        <Input
+                          type="number"
+                          min={0}
+                          max={60}
+                          value={s.coalesce_seconds}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10)
+                            set('coalesce_seconds', Number.isNaN(n) ? 0 : Math.max(0, Math.min(60, n)))
+                          }}
+                          className="pr-8"
+                        />
+                        <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
+                      </div>
+                    </Field>
+                    <Field label="最长合并等待" hint="持续有新消息时最多等多久开始处理，默认 20 秒（0–300 秒）。">
+                      <div className="relative">
+                        <Input
+                          type="number"
+                          min={0}
+                          max={300}
+                          value={s.coalesce_max_seconds}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10)
+                            set('coalesce_max_seconds', Number.isNaN(n) ? 0 : Math.max(0, Math.min(300, n)))
+                          }}
+                          className="pr-8"
+                        />
+                        <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
+                      </div>
+                    </Field>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-3 py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <div className="min-w-0">
+                      <div className="text-body font-medium">人工接管策略</div>
+                      <div className="text-caption text-fg-3">
+                        {s.takeover_mode === 'auto'
+                          ? '全自动：始终由 Agent 自动处理并直接发送回复。'
+                          : s.takeover_mode === 'assist'
+                            ? '辅助草稿：Agent 生成的回复先保存为草稿，经你在控制台确认后再发出。'
+                            : '人工优先：检测到你本人在会话中手动发言时，自动暂停该会话的 AI 回复。'}
+                      </div>
+                    </div>
+                    <Seg
+                      value={s.takeover_mode}
+                      onChange={(v) => set('takeover_mode', v)}
+                      options={[
+                        { value: 'auto', label: '全自动' },
+                        { value: 'human_first', label: '人工优先' },
+                        { value: 'assist', label: '辅助草稿' },
+                      ]}
+                    />
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <Field label="人工介入后暂停自动回复时长" hint="本人在某会话手动回复后暂停 AI 的分钟数（0–1440 分钟，默认 10 分钟）。">
+                      <div className="relative">
+                        <Input
+                          type="number"
+                          min={0}
+                          max={1440}
+                          value={s.takeover_pause_minutes}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10)
+                            set('takeover_pause_minutes', Number.isNaN(n) ? 0 : Math.max(0, Math.min(1440, n)))
+                          }}
+                          className="pr-10"
+                        />
+                        <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">分钟</span>
+                      </div>
+                    </Field>
+                  </div>
+                </div>
+
+                <SwitchRow
+                  title="回复前检查本人是否已介入"
+                  hint="Agent 准备发送回复前，若发现你刚才已经手动回复了该会话，则自动取消发送避免冲突。"
+                  checked={s.pre_reply_human_check}
+                  onChange={(v) => set('pre_reply_human_check', v)}
+                />
+
+                <div className="py-1">
+                  <SwitchRow
+                    title="防 AI 互相无限回复"
+                    hint="识别对方机器人或数字分身的高频往返消息，达到阈值后自动冷却熔断。"
+                    checked={s.anti_loop_enabled}
+                    onChange={(v) => set('anti_loop_enabled', v)}
+                  />
+                  {s.anti_loop_enabled && (
+                    <div className="flex flex-col gap-4 pt-1 pb-3">
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <Field label="单对话最大连续回合" hint="连续往返超过该次数触发冷却（1–20，默认 3）。">
+                          <div className="relative">
+                            <Input
+                              type="number"
+                              min={1}
+                              max={20}
+                              value={s.anti_loop_max_turns || ''}
+                              onChange={(e) => {
+                                const n = parseInt(e.target.value, 10)
+                                set('anti_loop_max_turns', Number.isNaN(n) ? 0 : n)
+                              }}
+                              onBlur={() => set('anti_loop_max_turns', clamp(s.anti_loop_max_turns, 1, 20, 3))}
+                              className="pr-8"
+                            />
+                            <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">轮</span>
+                          </div>
+                        </Field>
+                        <Field label="统计时间窗口" hint="在此窗口内累计 AI 互聊次数（30–3600 秒，默认 300）。">
+                          <div className="relative">
+                            <Input
+                              type="number"
+                              min={30}
+                              max={3600}
+                              value={s.anti_loop_window_seconds || ''}
+                              onChange={(e) => {
+                                const n = parseInt(e.target.value, 10)
+                                set('anti_loop_window_seconds', Number.isNaN(n) ? 0 : n)
+                              }}
+                              onBlur={() => set('anti_loop_window_seconds', clamp(s.anti_loop_window_seconds, 30, 3600, 300))}
+                              className="pr-8"
+                            />
+                            <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
+                          </div>
+                        </Field>
+                        <Field label="熔断冷却时长" hint="触发保护后暂停自动回复的时长（30–86400 秒，默认 600）。">
+                          <div className="relative">
+                            <Input
+                              type="number"
+                              min={30}
+                              max={86400}
+                              value={s.anti_loop_cooldown_seconds || ''}
+                              onChange={(e) => {
+                                const n = parseInt(e.target.value, 10)
+                                set('anti_loop_cooldown_seconds', Number.isNaN(n) ? 0 : n)
+                              }}
+                              onBlur={() => set('anti_loop_cooldown_seconds', clamp(s.anti_loop_cooldown_seconds, 30, 86400, 600))}
+                              className="pr-8"
+                            />
+                            <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">秒</span>
+                          </div>
+                        </Field>
+                        <Field label="单会话窗口内回复上限" hint="同一会话窗口内最多自动回复条数（2–100，默认 12）。">
+                          <div className="relative">
+                            <Input
+                              type="number"
+                              min={2}
+                              max={100}
+                              value={s.anti_loop_chat_max_replies || ''}
+                              onChange={(e) => {
+                                const n = parseInt(e.target.value, 10)
+                                set('anti_loop_chat_max_replies', Number.isNaN(n) ? 0 : n)
+                              }}
+                              onBlur={() => set('anti_loop_chat_max_replies', clamp(s.anti_loop_chat_max_replies, 2, 100, 12))}
+                              className="pr-8"
+                            />
+                            <span className="absolute top-1/2 right-3 -translate-y-1/2 text-caption text-fg-3">条</span>
+                          </div>
+                        </Field>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-small font-medium">AI 身份识别特征词</span>
+                        <TagInput
+                          value={s.anti_loop_ai_markers}
+                          onChange={(v) => set('anti_loop_ai_markers', v)}
+                          placeholder="对方消息或署名命中任一词即判为 AI，回车添加"
+                        />
+                        <span className="text-caption text-fg-3">例如：数字分身、AI助理、🤖。也会自动结合你配置的回复署名进行识别。</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </Card>
+          </Section>
+
           <Section id="triggers" title="触发规则" note="留空则处理所有消息，多个条件需同时满足。你发给他人的消息不会触发。">
             <Card className="flex flex-col gap-4 p-5">
               <div className="grid gap-4 sm:grid-cols-2">
@@ -567,6 +826,67 @@ export function SettingsPage({ account: a }: { account: Account }) {
                 <div className="py-3">
                   <Link to={`/a/${enc(a.id)}/memory`} className="inline-flex items-center gap-1 text-small text-fg-3 no-underline hover:text-fg-1">
                     查看和修改记忆 <ArrowRight className="size-3.5" />
+                  </Link>
+                </div>
+              </div>
+            </Card>
+          </Section>
+
+          <Section id="reports" title="工作日报" note="定时汇总聊天记录、待办完成情况与本地 Git 提交，自动生成日报和周报草稿。">
+            <Card className="px-5 py-2">
+              <div className="divide-y divide-line-1">
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-body font-medium">每日日报时间</div>
+                    <div className="text-caption text-fg-3">账号运行时到点自动生成今日日报，留空则不自动生成。</div>
+                  </div>
+                  <Input type="time" value={s.daily_report_at} onChange={(e) => set('daily_report_at', e.target.value)} className="w-32" />
+                </div>
+
+                <div className="flex flex-col gap-3 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <div className="min-w-0">
+                      <div className="text-body font-medium">每周周报星期</div>
+                      <div className="text-caption text-fg-3">选择每周自动生成周报的日期。</div>
+                    </div>
+                    <Seg
+                      value={String(s.weekly_report_day)}
+                      onChange={(v) => set('weekly_report_day', parseInt(v, 10) || 0)}
+                      options={WEEKDAYS}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-body font-medium">每周周报时间</div>
+                      <div className="text-caption text-fg-3">在上面选定的星期几到点自动生成周报，留空则不自动生成。</div>
+                    </div>
+                    <Input type="time" value={s.weekly_report_at} onChange={(e) => set('weekly_report_at', e.target.value)} className="w-32" />
+                  </div>
+                </div>
+
+                <SwitchRow
+                  title="生成完成后发消息提醒自己"
+                  hint="自动生成日报或周报后，发一条摘要到「和自己的会话」，方便你在手机或控制台审阅后发送。"
+                  checked={s.report_send_self}
+                  onChange={(v) => set('report_send_self', v)}
+                />
+
+                <div className="py-3.5">
+                  <Field
+                    label="关联 Git 仓库目录（可选）"
+                    hint="生成日报/周报时自动扫描这些本地仓库近期的提交记录作为工作依据（仅读取 git log）。"
+                  >
+                    <DirListInput
+                      value={s.report_git_repos ?? []}
+                      onChange={(v) => set('report_git_repos', v)}
+                      placeholder="输入本地 Git 仓库目录路径，回车或点添加"
+                    />
+                  </Field>
+                </div>
+
+                <div className="py-3">
+                  <Link to={`/a/${enc(a.id)}/reports`} className="inline-flex items-center gap-1 text-small text-fg-3 no-underline hover:text-fg-1">
+                    查看和生成工作日报 <ArrowRight className="size-3.5" />
                   </Link>
                 </div>
               </div>

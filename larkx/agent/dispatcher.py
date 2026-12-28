@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import os
 import time
 from datetime import datetime
@@ -6,18 +7,27 @@ from xml.sax.saxutils import escape, quoteattr
 
 from loguru import logger
 
-from .. import accounts, memory
+from .. import accounts, memory, reports
+from .antiloop import LoopGuard
 
-INSTRUCTIONS = '以上是飞书会话里新到的一条消息(XML 里有会话/发送者/内容)。你是这个数字人,完整对话历史你都有。如果对方也是机器人且只是互相客套寒暄,直接结束不要再接话。'
+INSTRUCTIONS = (
+    '以上是飞书会话里新到的消息(XML 里有会话/发送者/内容; 连续多条合并时会以 <messages> 呈现)。'
+    '你是这个数字人,完整对话历史你都有。如果对方也是机器人且只是互相客套寒暄,直接结束不要再接话。'
+)
 OUTPUT_RULES = '不需要回复就直接结束,不要解释、不要复述消息。'
 # 发送选项,写给 agent 看。撤回、转发、@ 只在明确要求时用
-SEND_HELP = ('lark send 的其他用法: -m 按 markdown 发(代码块、列表、加粗、链接);--mention 用户id:名字 真正 @ 某人(可重复,'
-             '正文里写到的「@名字」会变成 @);--image 路径 / --file 路径 发图片或文件。lark recall 消息id 撤回自己发的消息;'
-             'lark forward 消息id... --to 会话id [--merge] 转发。lark task add --in 30m / --at "2026-01-02 09:00" / --daily 09:00 "要做的事" '
-             '安排定时任务(到点后在当前会话里交给你处理),lark task 查看,lark task rm 编号 删除。')
+SEND_HELP = (
+    'lark send 的其他用法: -m 按 markdown 发(代码块、列表、加粗、链接);--mention 用户id:名字 真正 @ 某人(可重复,'
+    '正文里写到的「@名字」会变成 @);--image 路径 / --file 路径 发图片或文件。lark recall 消息id 撤回自己发的消息;'
+    'lark forward 消息id... --to 会话id [--merge] 转发。lark task add --in 30m / --at "2026-01-02 09:00" / --daily 09:00 "要做的事" '
+    '安排定时任务(到点后在当前会话里交给你处理),lark task 查看,lark task rm 编号 删除。'
+    '当对话中出现明确的他人交代任务或本人承诺待办时,可用 lark todo add "标题" --role assigned_to_me|my_commitment|follow_up '
+    '--priority high|medium|low --due "截止时间" --pending 记录到智能待办中心供本人确认。'
+)
 # 太久以前的消息(重启后排队里剩下的、补收回来的)只入库不回复,免得回复几个小时前的事
 STALE_SECONDS = 600
 REVIEW_KEY = 'memory-review'
+TODO_EXTRACT_KEY = 'todo-extract'
 
 
 def _ts(msg: dict) -> str:
@@ -30,9 +40,52 @@ def _ts(msg: dict) -> str:
         return str(t)
 
 
+def _format_images_xml(imgs: list, indent: str = '  ') -> list:
+    if not imgs:
+        return []
+    lines = [f'{indent}<images>']
+    for img in imgs:
+        attrs = []
+        if img.get('path'):
+            attrs.append(f'path={quoteattr(str(img["path"]))}')
+        if img.get('key'):
+            attrs.append(f'key={quoteattr(str(img["key"]))}')
+        if img.get('width') and img.get('height'):
+            attrs.append(f'size={quoteattr(f"{img["width"]}x{img["height"]}")}')
+        if img.get('alt'):
+            attrs.append(f'alt={quoteattr(str(img["alt"]))}')
+        if img.get('error'):
+            attrs.append(f'error={quoteattr(str(img["error"]))}')
+        lines.append(f'{indent}  <image {" ".join(attrs)}/>')
+    lines.append(f'{indent}</images>')
+    return lines
+
+
 def build_xml_message(m: dict) -> str:
+    merged = m.get('_merged_messages') or []
+    if len(merged) > 1:
+        lines = [f'<messages count="{len(merged)}">']
+        lines.append(
+            f'  <chat id={quoteattr(str(m.get("chat_id")))} name={quoteattr(str(m.get("_chat_name") or ""))} '
+            f'type={quoteattr(str(m.get("chat_type_name") or ""))} anchor={quoteattr(str(m.get("anchor") or ""))}/>'
+        )
+        lines.append(f'  <sender id={quoteattr(str(m.get("from_id")))} name={quoteattr(str(m.get("_sender_name") or ""))}/>')
+        if m.get('at_me'):
+            lines.append('  <at_me>true</at_me>')
+        for item in merged:
+            lines.append(
+                f'  <item msg_id={quoteattr(str(item.get("msg_id") or ""))} time={quoteattr(_ts(item))}>'
+                f'{escape(str(item.get("content") or ""))}</item>'
+            )
+        lines.extend(_format_images_xml(m.get('_images') or [], indent='  '))
+        lines.append('</messages>')
+        return '\n'.join(lines)
+
     lines = ['<message>']
-    lines.append(f'  <chat id={quoteattr(str(m.get("chat_id")))} name={quoteattr(str(m.get("_chat_name") or ""))} type={quoteattr(str(m.get("chat_type_name") or ""))} anchor={quoteattr(str(m.get("anchor") or ""))}/>')
+    lines.append(
+        f'  <chat id={quoteattr(str(m.get("chat_id")))} name={quoteattr(str(m.get("_chat_name") or ""))} '
+        f'type={quoteattr(str(m.get("chat_type_name") or ""))} anchor={quoteattr(str(m.get("anchor") or ""))}/>'
+    )
     lines.append(f'  <sender id={quoteattr(str(m.get("from_id")))} name={quoteattr(str(m.get("_sender_name") or ""))}/>')
     if m.get('msg_id'):
         lines.append(f'  <msg_id>{escape(str(m["msg_id"]))}</msg_id>')
@@ -40,23 +93,7 @@ def build_xml_message(m: dict) -> str:
         lines.append('  <at_me>true</at_me>')
     lines.append(f'  <time>{escape(_ts(m))}</time>')
     lines.append(f'  <content>{escape(str(m.get("content") or ""))}</content>')
-    imgs = m.get('_images') or []
-    if imgs:
-        lines.append('  <images>')
-        for img in imgs:
-            attrs = []
-            if img.get('path'):
-                attrs.append(f'path={quoteattr(str(img["path"]))}')
-            if img.get('key'):
-                attrs.append(f'key={quoteattr(str(img["key"]))}')
-            if img.get('width') and img.get('height'):
-                attrs.append(f'size={quoteattr(f"{img["width"]}x{img["height"]}")}')
-            if img.get('alt'):
-                attrs.append(f'alt={quoteattr(str(img["alt"]))}')
-            if img.get('error'):
-                attrs.append(f'error={quoteattr(str(img["error"]))}')
-            lines.append(f'    <image {" ".join(attrs)}/>')
-        lines.append('  </images>')
+    lines.extend(_format_images_xml(m.get('_images') or [], indent='  '))
     lines.append('</message>')
     return '\n'.join(lines)
 
@@ -68,6 +105,62 @@ def is_stale(msg: dict, now: float = None) -> bool:
         return False
 
 
+def _merge_messages(msgs: list) -> dict:
+    if len(msgs) == 1:
+        return msgs[0]
+    last = dict(msgs[-1])
+    first = msgs[0]
+    all_images = []
+    seen_img = set()
+    parts = []
+    for m in msgs:
+        c = (m.get('content') or '').strip()
+        if c:
+            parts.append(c)
+        for img in (m.get('_images') or []):
+            sig = img.get('path') or img.get('key') or id(img)
+            if sig not in seen_img:
+                seen_img.add(sig)
+                all_images.append(img)
+    last['_merged_messages'] = [
+        {
+            'msg_id': m.get('msg_id') or '',
+            'create_time': m.get('create_time') or 0,
+            'content': m.get('content') or '',
+        }
+        for m in msgs
+    ]
+    last['_images'] = all_images
+    last['at_me'] = any(bool(m.get('at_me')) for m in msgs)
+    last['_first_create_time'] = first.get('create_time') or last.get('create_time') or 0
+    last['content'] = '\n'.join(parts) if parts else (last.get('content') or '')
+    return last
+
+
+def _msg_kind(msg: dict) -> str:
+    if msg.get('_review') is not None:
+        return 'review'
+    if msg.get('_report') is not None:
+        return 'report'
+    if msg.get('_todo_extract') is not None:
+        return 'todo_extract'
+    if msg.get('_task') is not None:
+        return 'task'
+    return 'message'
+
+
+def _msg_preview(msg: dict, kind: str) -> str:
+    if kind == 'review':
+        return '每日回顾与工作简报整理'
+    if kind == 'report':
+        return msg.get('_report_title') or '自动生成工作报告'
+    if kind == 'todo_extract':
+        return '从近期聊天记录提取待办事项'
+    if kind == 'task':
+        return str(msg.get('_task') or '')[:200]
+    return str(msg.get('content') or '')[:200]
+
+
 class SessionWorker:
     def __init__(self, dispatcher, session_key: str):
         self.dispatcher = dispatcher
@@ -75,29 +168,33 @@ class SessionWorker:
         self.queue = asyncio.Queue()
         self.busy = False
         self.current = None
+        self.current_meta = None
         self._interrupted = False
+        self._interrupt_reason = ''
         self.task = asyncio.create_task(self._run())
 
     async def _run(self):
         while True:
             pending_id, msg = await self.queue.get()
-            self.busy, self._interrupted = True, False
-            self.current = asyncio.ensure_future(self.dispatcher.handle_message(self.session_key, msg))
+            self.busy, self._interrupted, self._interrupt_reason = True, False, ''
+            self.current = asyncio.ensure_future(self.dispatcher.handle_message(self.session_key, msg, worker=self))
             try:
                 await self.current
             except asyncio.CancelledError:
                 if not self._interrupted:
                     raise          # 整个 worker 被取消(停账号),排队记录留着,下次启动接着处理
-                self.dispatcher.log.info(f'已打断 [{self.session_key}] 正在处理的消息')
+                reason = self._interrupt_reason or '已打断正在处理的消息'
+                self.dispatcher.log.info(f'{reason} [{self.session_key}]')
             except Exception as e:
                 self.dispatcher.log.error(f'处理消息异常 [{self.session_key}]: {e}')
-            self.busy, self.current = False, None
+            self.busy, self.current, self.current_meta = False, None, None
             self.dispatcher.forget(pending_id)
 
-    def interrupt(self) -> bool:
+    def interrupt(self, reason: str = '') -> bool:
         """打断正在跑的这条(agent 子进程会被杀掉)。"""
         if self.current and not self.current.done():
             self._interrupted = True
+            self._interrupt_reason = reason
             self.current.cancel()
             return True
         return False
@@ -116,6 +213,9 @@ class AgentDispatcher:
         self.denied = None         # 名单外的人触发时的回调(由 Listener 设置)
         self.accepted = None       # 消息交给 agent 时的回调(点 👌)
         self.prepare = None        # 入队前的异步预处理(如按需下载消息图片)
+        self.on_report_ready = None  # 日报/周报生成完毕后的回调
+        self.loop_guard = LoopGuard(self.cfg)
+        self._coalesce = {}        # (session_key, sender_id) -> buffer dict
 
     def session_key_of(self, msg: dict) -> str:
         scope = self.cfg['context_scope']
@@ -180,21 +280,172 @@ class AgentDispatcher:
             return
         if cmd and not is_owner:
             return             # 别人发的 /stop、/clear 不当命令,也不交给 agent
+
+        chat_id = str(msg.get('chat_id') or '')
+        key = self.session_key_of(msg)
+        # 人工优先模式: 若本会话处于本人人工接管暂停期, 跳过自动回复
+        if not self_chat and self.cfg.get('takeover_mode') == 'human_first' and self.storage and self.storage.takeover_is_paused(chat_id):
+            self.log.info(f'会话 [{chat_name or chat_id}] 处于人工接管暂停期，跳过自动回复')
+            return
+        # 防 AI 无限互聊熔断保护
+        if not self_chat:
+            allowed, reason = self.loop_guard.check(msg)
+            if not allowed:
+                self.log.warning(f'[{chat_name or chat_id}] {reason}')
+                if self.storage:
+                    self.storage.agent_run_record_event(
+                        key, chat_id, chat_name, msg.get('anchor') or '',
+                        str(msg.get('from_id') or ''), sender_name,
+                        [msg.get('msg_id')] if msg.get('msg_id') else [],
+                        msg.get('content') or '', status='skipped_loop', error=reason,
+                    )
+                return
+
         if self.accepted:
             self.accepted(msg)
         if self.prepare:
             await self.prepare(msg)
-        await self._enqueue(msg, chat_name, sender_name)
+
+        coalesce_sec = float(self.cfg.get('coalesce_seconds') or 0)
+        if coalesce_sec > 0:
+            await self._buffer_message(msg, chat_name, sender_name, key=key)
+        else:
+            await self._enqueue(msg, chat_name, sender_name, key=key)
+
+    async def _buffer_message(self, msg: dict, chat_name: str, sender_name: str, key: str):
+        """按 (session_key, sender_id) 合并同一发送者连续发出的多条消息(防抖 + 最长等待上限)。"""
+        msg = dict(msg)
+        msg.pop('_raw_images', None)
+        msg['_chat_name'] = chat_name or msg.get('_chat_name', '')
+        msg['_sender_name'] = sender_name or msg.get('_sender_name', '')
+        sender_id = str(msg.get('from_id') or '')
+        buf_key = (key, sender_id)
+        now = time.time()
+        wait_s = max(0.0, float(self.cfg.get('coalesce_seconds') or 0))
+        max_s = max(0.0, float(self.cfg.get('coalesce_max_seconds') or 0))
+        buf = self._coalesce.get(buf_key)
+        if buf is None:
+            buf = {
+                'key': key,
+                'chat_id': str(msg.get('chat_id') or ''),
+                'chat_name': msg['_chat_name'],
+                'anchor': msg.get('anchor') or '',
+                'sender_id': sender_id,
+                'sender_name': msg['_sender_name'],
+                'msgs': [msg],
+                'first_at': now,
+                'task': None,
+            }
+            self._coalesce[buf_key] = buf
+        else:
+            buf['msgs'].append(msg)
+            if buf.get('task') and not buf['task'].done():
+                buf['task'].cancel()
+        remaining = wait_s
+        if max_s > 0:
+            remaining = min(wait_s, max(0.0, max_s - (now - buf['first_at'])))
+        if remaining <= 0.01:
+            await self._flush_buffer(buf_key)
+            return
+        buf['flush_at'] = now + remaining
+        buf['task'] = asyncio.create_task(self._delayed_flush(buf_key, remaining))
+
+    async def _delayed_flush(self, buf_key: tuple, delay: float):
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await self._flush_buffer(buf_key)
+
+    async def _flush_buffer(self, buf_key: tuple):
+        buf = self._coalesce.pop(buf_key, None)
+        if not buf or not buf['msgs']:
+            return
+        chat_id = buf['chat_id']
+        # 合并等待期间若本人已接管, 直接丢弃缓冲批次
+        if self.cfg.get('takeover_mode') == 'human_first' and self.storage and self.storage.takeover_is_paused(chat_id):
+            self.log.info(f'会话 [{buf["chat_name"] or chat_id}] 等待合并期间本人已接管，取消本次批处理')
+            return
+        merged = _merge_messages(buf['msgs'])
+        if len(buf['msgs']) > 1:
+            self.log.info(f'合并了 [{buf["chat_name"] or chat_id}] {buf["sender_name"] or buf["sender_id"]} 的 {len(buf["msgs"])} 条连续消息')
+        await self._enqueue(merged, chat_name=buf['chat_name'], sender_name=buf['sender_name'], key=buf['key'])
+
+    def _cancel_coalesce(self, session_key: str = None, chat_id: str = None) -> int:
+        cancelled = 0
+        for bk, buf in list(self._coalesce.items()):
+            match = (session_key is not None and bk[0] == session_key) or (chat_id is not None and buf.get('chat_id') == str(chat_id))
+            if session_key is None and chat_id is None:
+                match = True
+            if match:
+                self._coalesce.pop(bk, None)
+                t = buf.get('task')
+                if t and not t.done():
+                    t.cancel()
+                cancelled += len(buf.get('msgs') or [])
+        return cancelled
+
+    def has_active_chat(self, chat_id: str) -> bool:
+        cid = str(chat_id or '')
+        for w in self.workers.values():
+            if w.busy and w.current_meta and str(w.current_meta.get('chat_id') or '') == cid:
+                return True
+        return any(buf.get('chat_id') == cid for buf in self._coalesce.values())
+
+    def notify_human_reply(self, chat_id: str, anchor: str = '', ts: int = None) -> dict:
+        """检测到本人在某会话手动发送消息(非 agent_sent):
+        1. 记录人工活跃时间并重置防 AI 互聊计数
+        2. 在「人工优先」模式下打断正在处理的 AI 任务、清空缓冲与排队、并暂停自动回复 N 分钟。"""
+        cid = str(chat_id or '')
+        if not cid:
+            return {'interrupted': 0, 'drained': 0, 'paused_minutes': 0}
+        now = int(ts or time.time())
+        self.loop_guard.reset_chat(cid)
+        mode = self.cfg.get('takeover_mode') or 'human_first'
+        pause_mins = int(self.cfg.get('takeover_pause_minutes') or 0) if mode == 'human_first' else 0
+        if self.storage:
+            self.storage.takeover_record_human(
+                cid, ts=now, pause_minutes=pause_mins,
+                reason='检测到本人人工回复' if pause_mins > 0 else '',
+            )
+        if mode != 'human_first':
+            return {'interrupted': 0, 'drained': 0, 'paused_minutes': 0}
+
+        drained = self._cancel_coalesce(chat_id=cid)
+        interrupted = 0
+        for key, w in list(self.workers.items()):
+            # 匹配该会话对应的 worker(支持 anchor / chat / global 范围)
+            w_chat = str((w.current_meta or {}).get('chat_id') or '')
+            key_matches = (key == cid) or key.startswith(cid + ':') or (w_chat == cid)
+            if not key_matches:
+                continue
+            if anchor and self.cfg.get('context_scope') == 'anchor' and key.startswith(cid + ':'):
+                key_anchor = key.split(':', 1)[1]
+                if key_anchor and key_anchor != anchor:
+                    continue
+            drained += self._drain_queue(key)
+            if w.busy and w.current_meta:
+                run_id = w.current_meta.get('run_id')
+                if run_id and self.storage:
+                    self.storage.agent_run_mark_replied(run_id, status='skipped_human', error='本人已人工介入，取消 AI 回复')
+            if w.interrupt(reason='检测到本人人工回复，已中止 AI 任务'):
+                interrupted += 1
+        cname = self.storage.get_chat_name(cid) if self.storage else cid
+        self.log.info(
+            f'人工接管 [{cname or cid}]: 中止 {interrupted} 个处理中任务, 清空 {drained} 条待发消息'
+            + (f', 暂停自动回复 {pause_mins} 分钟' if pause_mins else '')
+        )
+        return {'interrupted': interrupted, 'drained': drained, 'paused_minutes': pause_mins}
 
     async def _run_command(self, cmd, remainder, msg, chat_name, sender_name):
         key = self.session_key_of(msg)
         chat_id = str(msg['chat_id'])
         root_id = (msg.get('anchor') or '') or None
-        n = self._drain_queue(key)
+        n = self._drain_queue(key) + self._cancel_coalesce(session_key=key)
         if cmd == 'clear':
             self.backend.reset_session(key)
             self.memory_seen.pop(key, None)
-        stopped = self._interrupt(key)
+        stopped = self._interrupt(key, reason='收到 /stop 指令')
         if remainder:
             await self._enqueue({**msg, 'content': remainder}, chat_name, sender_name)
             return
@@ -215,20 +466,64 @@ class AgentDispatcher:
             self.workers[key] = SessionWorker(self, key)
         await self.workers[key].queue.put((pending_id, msg))
 
-    async def enqueue_task(self, task):
+    async def enqueue_task(self, task, task_run_id: int = 0):
         """定时任务到点:当成一条消息交给创建它的那个会话。"""
-        msg = {'_task': task.content, 'chat_id': task.chat_id, 'anchor': task.anchor, 'scope': 'topic' if task.anchor else 'chat',
-               'create_time': int(time.time())}
-        await self._enqueue(msg, key=self.session_key_of(msg))
+        chat_name = self.storage.get_chat_name(task.chat_id) if self.storage else ''
+        msg = {
+            '_task': task.content,
+            '_task_id': int(task.id),
+            '_task_run_id': int(task_run_id or 0),
+            '_chat_name': chat_name,
+            'chat_id': task.chat_id,
+            'anchor': task.anchor,
+            'scope': 'topic' if task.anchor else 'chat',
+            'create_time': int(time.time()),
+        }
+        await self._enqueue(msg, chat_name=chat_name, key=self.session_key_of(msg))
 
-    async def enqueue_review(self, transcript: str) -> bool:
+    async def enqueue_review(self, transcript: str, stats: dict = None) -> bool:
         """每日回顾:单独的会话,不和任何聊天混在一起,每次都从新会话开始,不会一天天越堆越长。
         上一次还在排队或进行中时不再重复,返回 False。"""
         w = self.workers.get(REVIEW_KEY)
         if w and (w.busy or not w.queue.empty()):
             return False
         self.backend.reset_session(REVIEW_KEY)
-        await self._enqueue({'_review': transcript, 'chat_id': '', 'create_time': int(time.time())}, key=REVIEW_KEY)
+        await self._enqueue(
+            {'_review': transcript, '_review_stats': stats or {}, 'chat_id': '', 'create_time': int(time.time())},
+            key=REVIEW_KEY,
+        )
+        return True
+
+    async def enqueue_report(self, kind: str, period_key: str, title: str, prompt: str,
+                             evidence: dict, notify_self: bool = False) -> bool:
+        key = f'work-report-{kind}'
+        w = self.workers.get(key)
+        if w and (w.busy or not w.queue.empty()):
+            return False
+        self.backend.reset_session(key)
+        await self._enqueue({
+            '_report': kind,
+            '_report_period': period_key,
+            '_report_title': title,
+            '_report_prompt': prompt,
+            '_report_evidence': evidence,
+            '_report_notify_self': bool(notify_self),
+            'chat_id': '',
+            'create_time': int(time.time()),
+        }, key=key)
+        return True
+
+    async def enqueue_todo_extract(self, transcript: str) -> bool:
+        w = self.workers.get(TODO_EXTRACT_KEY)
+        if w and (w.busy or not w.queue.empty()):
+            return False
+        self.backend.reset_session(TODO_EXTRACT_KEY)
+        await self._enqueue({
+            '_todo_extract': transcript,
+            '_todo_prompt': reports.build_todo_extract_prompt(transcript),
+            'chat_id': '',
+            'create_time': int(time.time()),
+        }, key=TODO_EXTRACT_KEY)
         return True
 
     async def restore(self):
@@ -270,12 +565,81 @@ class AgentDispatcher:
 
     def stats(self) -> dict:
         workers = list(self.workers.values())
-        return {'busy': sum(1 for w in workers if w.busy), 'queued': sum(w.queue.qsize() for w in workers)}
+        coalescing = sum(len(b.get('msgs') or []) for b in self._coalesce.values())
+        stuck_thresh = max(30, int(self.cfg.get('stuck_threshold_seconds') or 180))
+        now = time.time()
+        stuck = 0
+        for w in workers:
+            if w.busy and w.current_meta and (now - float(w.current_meta.get('started_at') or now)) >= stuck_thresh:
+                stuck += 1
+        return {
+            'busy': sum(1 for w in workers if w.busy),
+            'queued': sum(w.queue.qsize() for w in workers),
+            'coalescing': coalescing,
+            'stuck': stuck,
+        }
+
+    def live_status(self) -> dict:
+        """返回每个运行中/合并中任务的实时状态、已耗时与卡住检测。"""
+        now = time.time()
+        stuck_thresh = max(30, int(self.cfg.get('stuck_threshold_seconds') or 180))
+        active = []
+        for w in list(self.workers.values()):
+            if w.busy and w.current_meta:
+                m = w.current_meta
+                elapsed = max(0, int(now - float(m.get('started_at') or now)))
+                active.append({
+                    'session_key': w.session_key,
+                    'chat_id': m.get('chat_id') or '',
+                    'chat_name': m.get('chat_name') or m.get('chat_id') or '',
+                    'anchor': m.get('anchor') or '',
+                    'sender_name': m.get('sender_name') or '',
+                    'kind': m.get('kind') or 'message',
+                    'preview': m.get('preview') or '',
+                    'stage': 'running',
+                    'started_at': int(m.get('started_at') or now),
+                    'elapsed_sec': elapsed,
+                    'queued': w.queue.qsize(),
+                    'merged_count': int(m.get('merged_count') or 1),
+                    'stuck': elapsed >= stuck_thresh,
+                    'stuck_threshold': stuck_thresh,
+                    'pid': m.get('pid') or 0,
+                })
+        for buf in list(self._coalesce.values()):
+            msgs = buf.get('msgs') or []
+            if not msgs:
+                continue
+            elapsed = max(0, int(now - float(buf.get('first_at') or now)))
+            active.append({
+                'session_key': buf['key'],
+                'chat_id': buf['chat_id'],
+                'chat_name': buf['chat_name'] or buf['chat_id'],
+                'anchor': buf['anchor'],
+                'sender_name': buf['sender_name'] or buf['sender_id'],
+                'kind': 'message',
+                'preview': ' / '.join((m.get('content') or '').strip()[:60] for m in msgs[-3:]),
+                'stage': 'coalescing',
+                'started_at': int(buf.get('first_at') or now),
+                'elapsed_sec': elapsed,
+                'queued': 0,
+                'merged_count': len(msgs),
+                'stuck': False,
+                'stuck_threshold': stuck_thresh,
+                'pid': 0,
+            })
+        active.sort(key=lambda x: (0 if x['stuck'] else 1, -x['elapsed_sec']))
+        return {**self.stats(), 'active': active, 'loop_blocks': self.loop_guard.active_blocks(now)}
+
+    def interrupt_session(self, session_key: str) -> dict:
+        """强制打断指定会话当前正在跑的任务(不重置上下文)。"""
+        dropped = self._cancel_coalesce(session_key=session_key)
+        stopped = self._interrupt(session_key, reason='在控制台手动终止任务')
+        return {'stopped': stopped, 'dropped_coalesced': dropped}
 
     def clear_session(self, session_key: str) -> int:
         """清排队 + 打断正在跑的 + 换新 agent 会话(和 /clear 一样)。返回清掉的排队条数。"""
-        n = self._drain_queue(session_key)
-        self._interrupt(session_key)
+        n = self._drain_queue(session_key) + self._cancel_coalesce(session_key=session_key)
+        self._interrupt(session_key, reason='清空会话')
         self.backend.reset_session(session_key)
         self.memory_seen.pop(session_key, None)
         return n
@@ -306,12 +670,13 @@ class AgentDispatcher:
             self.forget(pending_id)
             n += 1
 
-    def _interrupt(self, key) -> bool:
+    def _interrupt(self, key, reason: str = '') -> bool:
         w = self.workers.get(key)
-        return bool(w and w.interrupt())
+        return bool(w and w.interrupt(reason=reason))
 
     async def shutdown(self):
         """停账号时取消所有排队 worker(会顺带杀掉正在跑的 agent 子进程)。排队记录留着,下次启动接着处理。"""
+        self._cancel_coalesce()
         workers, self.workers = list(self.workers.values()), {}
         for w in workers:
             w.task.cancel()
@@ -320,11 +685,11 @@ class AgentDispatcher:
     def _account_flag(self) -> str:
         return '' if self.account_id == accounts.DEFAULT_ID else f' --account {self.account_id}'
 
-    def _memory_prefix(self, session_key: str) -> str:
-        """开了长期记忆时,这个会话第一次处理、或者记忆变了,才附上最新的记忆。"""
+    def _memory_prefix(self, session_key: str, chat_id: str = '') -> str:
+        """开了长期记忆时,这个会话第一次处理、或者该会话可见的分层记忆变了,才附上最新版。"""
         if not self.cfg.get('memory_enabled'):
             return ''
-        block = memory.prompt_block(self.account_id)
+        block = memory.prompt_block(self.account_id, chat_id=chat_id)
         if self.memory_seen.get(session_key) == block:
             return ''
         self.memory_seen[session_key] = block
@@ -370,8 +735,16 @@ class AgentDispatcher:
     def build_prompt(self, session_key: str, msg: dict) -> str:
         acct = self._account_flag()
         if msg.get('_review') is not None:
-            return (memory.prompt_block(self.account_id) + '\n\n' + memory.REVIEW_PROMPT.format(acct=acct) + '\n\n<chats>\n'
-                    + msg['_review'] + '\n</chats>')
+            return (
+                memory.review_memory_context(self.account_id, self.storage)
+                + '\n\n' + memory.REVIEW_PROMPT.format(acct=acct)
+                + '\n\n<chats>\n' + msg['_review'] + '\n</chats>'
+            )
+        if msg.get('_report') is not None:
+            return msg.get('_report_prompt') or ''
+        if msg.get('_todo_extract') is not None:
+            return msg.get('_todo_prompt') or ''
+
         chat_id = str(msg['chat_id'])
         if msg.get('_task') is not None:
             body = f'<task>\n  <chat id={quoteattr(chat_id)} anchor={quoteattr(str(msg.get("anchor") or ""))}/>\n  <content>{escape(msg["_task"])}</content>\n</task>'
@@ -383,22 +756,161 @@ class AgentDispatcher:
         allowed_dirs = self._allowed_dirs_block(msg)
         reply_cmd = f'lark send {chat_id} -m "<回复内容>"' + self.reply_flags(msg) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
+        if self.cfg.get('takeover_mode') == 'assist' and msg.get('_task') is None:
+            rules += '\n当前为辅助审核模式: 调用 lark send 时回复会先存为草稿供本人确认后发出，请正常写出完整最终回复并执行 lark send。'
         imgs = msg.get('_images') or []
         if imgs:
             if any(i.get('path') for i in imgs):
                 rules += '\n消息附带的 <images> 本地图片已下载: Codex 会直接作为图像附件传入,如看不到或使用 Claude Code / Antigravity 请直接读取对应 path 的图片文件后再回答。'
             if any(i.get('error') for i in imgs):
                 rules += '\n部分图片下载失败(见 <image error="..."/>),请如实说明,不要猜测图片内容。'
-        return self._memory_prefix(session_key) + body + '\n\n' + lead + chat_rules + allowed_dirs + '\n' + rules
+        return self._memory_prefix(session_key, chat_id=chat_id) + body + '\n\n' + lead + chat_rules + allowed_dirs + '\n' + rules
 
-    async def handle_message(self, session_key: str, msg: dict):
+    async def _invoke_backend(self, session_key: str, prompt: str, chat_id: str, anchor: str,
+                              images: list, extra_env: dict, on_proc):
+        sig = inspect.signature(self.backend.run)
+        kwargs = {'chat_id': chat_id, 'anchor': anchor, 'images': images}
+        if 'extra_env' in sig.parameters:
+            kwargs['extra_env'] = extra_env
+        if 'on_proc' in sig.parameters:
+            kwargs['on_proc'] = on_proc
+        return await self.backend.run(session_key, prompt, **kwargs)
+
+    async def handle_message(self, session_key: str, msg: dict, worker: SessionWorker = None):
+        kind = _msg_kind(msg)
+        chat_id = str(msg.get('chat_id') or '')
+        chat_name = msg.get('_chat_name') or (self.storage.get_chat_name(chat_id) if (self.storage and chat_id) else '')
+        anchor = msg.get('anchor') or ''
+        sender_id = str(msg.get('from_id') or '')
+        sender_name = msg.get('_sender_name') or ''
+        merged = msg.get('_merged_messages') or []
+        msg_ids = [m.get('msg_id') for m in merged if m.get('msg_id')] if merged else ([msg.get('msg_id')] if msg.get('msg_id') else [])
+        preview = _msg_preview(msg, kind)
+
+        started = time.time()
+        run_id = 0
+        if self.storage:
+            run_id = self.storage.agent_run_start(
+                session_key, chat_id, chat_name, anchor, sender_id, sender_name, msg_ids, preview, kind=kind,
+            )
+
+        meta = {
+            'run_id': run_id,
+            'session_key': session_key,
+            'chat_id': chat_id,
+            'chat_name': chat_name,
+            'anchor': anchor,
+            'sender_name': sender_name,
+            'kind': kind,
+            'preview': preview,
+            'started_at': started,
+            'merged_count': max(1, len(merged)),
+            'pid': 0,
+        }
+        if worker is not None:
+            worker.current_meta = meta
+
+        def on_proc(proc):
+            meta['pid'] = getattr(proc, 'pid', 0) if proc else 0
+
         prompt = self.build_prompt(session_key, msg)
         images = [img['path'] for img in (msg.get('_images') or []) if img.get('path') and os.path.isfile(img['path'])]
+        trigger_ts = int(msg.get('create_time') or started)
+        extra_env = {
+            'LARKX_RUN_ID': str(run_id) if run_id else '',
+            'LARKX_TRIGGER_TIME': str(trigger_ts),
+            'LARKX_TRIGGER_SENDER': sender_name or sender_id,
+            'LARKX_TRIGGER_PREVIEW': preview[:200],
+            'LARKX_TRIGGER_MSG_ID': str(msg.get('msg_id') or ''),
+        }
+
+        status, error, out = 'success', '', ''
         try:
-            out = await self.backend.run(session_key, prompt, chat_id=str(msg.get('chat_id') or ''), anchor=(msg.get('anchor') or ''), images=images)
+            out = await self._invoke_backend(session_key, prompt, chat_id, anchor, images, extra_env, on_proc)
+            res = self.backend.last_result(session_key) if hasattr(self.backend, 'last_result') else {'status': 'success', 'error': ''}
+            status = res.get('status') or 'success'
+            error = res.get('error') or ''
+        except asyncio.CancelledError:
+            status = 'cancelled'
+            error = (worker._interrupt_reason if worker else '') or '已打断'
+            raise
+        except Exception as e:
+            status = 'failed'
+            error = str(e)
+            raise
         finally:
+            duration_ms = max(0, int((time.time() - started) * 1000))
+            if self.storage and run_id:
+                self.storage.agent_run_finish(run_id, status=status, duration_ms=duration_ms, error=error)
+            if msg.get('_task_run_id') and self.storage:
+                t_status = 'success' if status == 'success' else ('cancelled' if status == 'cancelled' else 'failed')
+                self.storage.task_run_finish(msg['_task_run_id'], t_status, error=error, output_preview=out[:300] if out else '')
             # 第一轮没跑成功时会话还没建立(下次会换一个新会话),记忆下次要重新附上
             if not self.backend.session_started(session_key):
                 self.memory_seen.pop(session_key, None)
+
+        if kind == 'message' and status == 'success' and chat_id:
+            # 若本次 Agent 实际发出了回复, 更新防循环计数
+            replied = False
+            if self.storage and run_id:
+                s = self.storage.Session()
+                try:
+                    from ..storage.models import AgentRun
+                    row = s.get(AgentRun, run_id)
+                    replied = bool(row and row.replied)
+                finally:
+                    s.close()
+            if replied:
+                self.loop_guard.record_reply(chat_id, sender_id)
+
+        if kind == 'review' and status == 'success' and self.storage:
+            parsed = memory.parse_daily_briefing(out)
+            if parsed.get('summary') or parsed.get('important_items') or parsed.get('followups'):
+                self.storage.briefing_add(
+                    datetime.now().strftime('%Y-%m-%d'),
+                    parsed.get('summary') or '已完成每日聊天回顾与记忆整理。',
+                    important_items=parsed.get('important_items') or [],
+                    followups=parsed.get('followups') or [],
+                    stats=msg.get('_review_stats') or {},
+                )
+                self.log.info('每日工作简报已生成并保存')
+
+        if kind == 'report' and self.storage:
+            md = reports.parse_work_report(out) if status == 'success' else ''
+            if not md:
+                md = reports.build_fallback_report(msg.get('_report_title') or '工作报告', msg.get('_report_evidence') or {})
+            row = self.storage.report_add(
+                kind=msg.get('_report') or 'daily',
+                period_key=msg.get('_report_period') or datetime.now().strftime('%Y-%m-%d'),
+                title=msg.get('_report_title') or '工作报告',
+                content=md,
+                evidence=msg.get('_report_evidence') or {},
+            )
+            self.log.info(f'工作报告 #{row.id}《{row.title}》已生成')
+            if callable(self.on_report_ready) and msg.get('_report_notify_self'):
+                try:
+                    await self.on_report_ready(row)
+                except Exception as e:
+                    self.log.debug(f'通知工作报告失败: {e}')
+
+        if kind == 'todo_extract' and status == 'success' and self.storage:
+            items = reports.parse_extracted_todos(out)
+            added = 0
+            for it in items:
+                cid = str(it.get('chat_id') or '')
+                self.storage.todo_add(
+                    title=str(it.get('title') or ''),
+                    detail=str(it.get('detail') or ''),
+                    source_chat_id=cid,
+                    source_sender=str(it.get('sender') or ''),
+                    role=str(it.get('role') or 'assigned_to_me'),
+                    priority=str(it.get('priority') or 'medium'),
+                    due_text=str(it.get('due_text') or ''),
+                    status='pending_confirm',
+                    created_by='agent',
+                )
+                added += 1
+            self.log.info(f'从近期聊天记录提取了 {added} 条待确认待办')
+
         if out:
             self.log.debug(f'[{session_key}] agent 输出: {out[:200]}')

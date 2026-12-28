@@ -31,6 +31,23 @@ DEFAULTS = {
     "deny_reply": "",
     "memory_enabled": False,
     "memory_review_at": "00:00",
+    "coalesce_seconds": 5,
+    "coalesce_max_seconds": 20,
+    "takeover_mode": "human_first",
+    "takeover_pause_minutes": 10,
+    "pre_reply_human_check": True,
+    "anti_loop_enabled": True,
+    "anti_loop_max_turns": 3,
+    "anti_loop_window_seconds": 300,
+    "anti_loop_cooldown_seconds": 600,
+    "anti_loop_chat_max_replies": 12,
+    "anti_loop_ai_markers": ["数字分身", "AI助理", "AI 助理", "AI助手", "AI 助手", "🤖"],
+    "stuck_threshold_seconds": 180,
+    "daily_report_at": "",
+    "weekly_report_day": 4,
+    "weekly_report_at": "",
+    "report_send_self": True,
+    "report_git_repos": [],
     "triggers": {
         "prefix": "",
         "chat_types": [],
@@ -46,8 +63,18 @@ DEFAULTS = {
 }
 
 # 可以按账号覆盖(web 里设置)的配置项
-SETTING_KEYS = ("agent_backend", "agent_model", "workdir", "allowed_dirs", "agent_timeout", "system_prompt", "context_scope", "mark_read", "reply_in_topic",
-                "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at", "triggers")
+SETTING_KEYS = (
+    "agent_backend", "agent_model", "workdir", "allowed_dirs", "agent_timeout", "system_prompt",
+    "context_scope", "mark_read", "reply_in_topic", "reply_mode", "reply_signature",
+    "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at",
+    "coalesce_seconds", "coalesce_max_seconds",
+    "takeover_mode", "takeover_pause_minutes", "pre_reply_human_check",
+    "anti_loop_enabled", "anti_loop_max_turns", "anti_loop_window_seconds",
+    "anti_loop_cooldown_seconds", "anti_loop_chat_max_replies", "anti_loop_ai_markers",
+    "stuck_threshold_seconds",
+    "daily_report_at", "weekly_report_day", "weekly_report_at", "report_send_self", "report_git_repos",
+    "triggers",
+)
 
 TRIGGER_ENV = {
     "prefix": "LARKX_TRIGGER_PREFIX",
@@ -93,9 +120,13 @@ def load_config(overrides: dict = None) -> dict:
         v = os.environ.get("LARKX_" + key.upper())
         if v:
             cfg[key] = v
-    for flag in ("mark_read", "reply_in_topic", "ack_reaction", "memory_enabled"):
+    for flag in ("mark_read", "reply_in_topic", "ack_reaction", "memory_enabled",
+                 "pre_reply_human_check", "anti_loop_enabled", "report_send_self"):
         if isinstance(cfg.get(flag), str):
             cfg[flag] = _as_bool(cfg[flag])
+    for lkey in ("allowed_dirs", "anti_loop_ai_markers", "report_git_repos"):
+        if isinstance(cfg.get(lkey), str):
+            cfg[lkey] = _as_list(cfg[lkey])
     triggers = dict(DEFAULTS["triggers"])
     for key, env_name in TRIGGER_ENV.items():
         v = os.environ.get(env_name)
@@ -113,5 +144,10 @@ def load_config(overrides: dict = None) -> dict:
             cfg["triggers"] = {**triggers, **v}
         elif key in SETTING_KEYS:
             cfg[key] = v
-    cfg["agent_timeout"] = _as_seconds(cfg.get("agent_timeout"))
+    for ikey in ("agent_timeout", "coalesce_seconds", "coalesce_max_seconds", "takeover_pause_minutes",
+                 "anti_loop_max_turns", "anti_loop_window_seconds", "anti_loop_cooldown_seconds",
+                 "anti_loop_chat_max_replies", "stuck_threshold_seconds", "weekly_report_day"):
+        cfg[ikey] = _as_seconds(cfg.get(ikey))
+    if cfg.get("takeover_mode") not in ("auto", "human_first", "assist"):
+        cfg["takeover_mode"] = DEFAULTS["takeover_mode"]
     return cfg

@@ -19,7 +19,7 @@ export interface Account {
   error: string
   backend: string
   memory: boolean
-  queue: { busy: number; queued: number }
+  queue: { busy: number; queued: number; coalescing?: number; stuck?: number }
 }
 
 export interface Meta {
@@ -28,6 +28,18 @@ export interface Meta {
   backends: { id: string; label: string; installed: boolean }[]
   regions: { id: string; label: string }[]
   auth_required: boolean
+}
+
+export interface SelfUpdateState {
+  supported: boolean
+  state: 'idle' | 'downloading' | 'ready' | 'applying' | 'error'
+  version: string
+  asset_name: string
+  downloaded_bytes: number
+  total_bytes: number
+  percent: number
+  downloaded_path: string
+  error: string
 }
 
 export interface UpdateInfo {
@@ -42,6 +54,7 @@ export interface UpdateInfo {
   releases_url: string
   repo_url: string
   error: string
+  self_update?: SelfUpdateState
 }
 
 export interface Runtime {
@@ -64,12 +77,127 @@ export interface ModelsResponse {
   models: ModelOption[]
 }
 
+export interface LiveRun {
+  session_key: string
+  chat_id: string
+  chat_name: string
+  anchor: string
+  sender_name: string
+  kind: string
+  preview: string
+  stage: 'running' | 'coalescing'
+  started_at: number
+  elapsed_sec: number
+  queued: number
+  merged_count: number
+  stuck: boolean
+  stuck_threshold: number
+  pid: number
+}
+
+export interface LoopBlock {
+  scope: 'chat' | 'pair'
+  chat_id: string
+  chat_name: string
+  sender_id: string
+  until: number
+  remaining_sec: number
+  reason: string
+}
+
+export interface SendFailure {
+  id: number
+  chat_id: string
+  chat: string
+  anchor: string
+  source: string
+  content_preview: string
+  error: string
+  created_at: number
+}
+
+export interface MissedMessage {
+  msg_id: string
+  chat_id: string
+  chat: string
+  sender: string
+  content: string
+  time: number
+  reason: string
+  error: string
+}
+
+export interface ReplyDraft {
+  id: number
+  chat_id: string
+  chat: string
+  anchor: string
+  quote_id: string
+  markdown: boolean
+  content: string
+  trigger_sender: string
+  trigger_preview: string
+  status: 'pending' | 'sent' | 'discarded'
+  created_at: number
+  updated_at: number
+  sent_msg_id: string
+}
+
+export interface TakeoverInfo {
+  chat_id: string
+  chat?: string
+  paused: boolean
+  paused_until: number
+  remaining_sec: number
+  last_human_at?: number
+  reason: string
+}
+
+export interface DailyBriefing {
+  id: number
+  date_key: string
+  summary: string
+  important_items: { level: string; chat: string; chat_id: string; title: string; detail: string }[]
+  followups: { who: string; chat: string; chat_id: string; content: string }[]
+  stats: Record<string, number>
+  created_at: number
+}
+
+export interface OverviewMetrics {
+  pending_count: number
+  coalescing_count: number
+  draft_count: number
+  avg_duration_ms: number
+  p95_duration_ms: number
+  send_failures_7d: number
+  missed_count: number
+  skipped_human_7d: number
+  skipped_loop_7d: number
+  todo_open: number
+  todo_pending: number
+  todo_overdue: number
+}
+
 export interface Overview {
   counts: { in: number; out: number }
   chats: number
   sessions: { key: string; chat_id: string; anchor: string; started: boolean; msg_count: number; last_active: string }[]
   recent: { id: number; time: number; direction: string; chat_id: string; chat: string; sender: string; sender_id: string; type: string; content: string }[]
   days: { date: string; in: number; out: number }[]
+  metrics?: OverviewMetrics
+  live?: {
+    busy: number
+    queued: number
+    coalescing: number
+    stuck: number
+    active: LiveRun[]
+    loop_blocks: LoopBlock[]
+  }
+  send_failures?: SendFailure[]
+  missed?: MissedMessage[]
+  drafts?: ReplyDraft[]
+  latest_briefing?: DailyBriefing | null
+  takeovers?: TakeoverInfo[]
 }
 
 export interface Chat {
@@ -85,6 +213,9 @@ export interface Chat {
   avatar: string
   agent_enabled: boolean
   has_prompt?: boolean
+  takeover?: { paused: boolean; paused_until: number; remaining_sec: number; reason: string }
+  project_ids?: string[]
+  pending_drafts?: number
 }
 
 export interface Topic {
@@ -138,6 +269,23 @@ export interface Settings {
   deny_reply: string
   memory_enabled: boolean
   memory_review_at: string
+  coalesce_seconds: number
+  coalesce_max_seconds: number
+  takeover_mode: 'auto' | 'human_first' | 'assist'
+  takeover_pause_minutes: number
+  pre_reply_human_check: boolean
+  anti_loop_enabled: boolean
+  anti_loop_max_turns: number
+  anti_loop_window_seconds: number
+  anti_loop_cooldown_seconds: number
+  anti_loop_chat_max_replies: number
+  anti_loop_ai_markers: string[]
+  stuck_threshold_seconds: number
+  daily_report_at: string
+  weekly_report_day: number
+  weekly_report_at: string
+  report_send_self: boolean
+  report_git_repos: string[]
   triggers: Triggers
 }
 
@@ -148,11 +296,33 @@ export interface Person {
   avatar: string
 }
 
+export interface MemoryProject {
+  id: string
+  name: string
+  description: string
+  chats: string[]
+  count: number
+  used: number
+  limit: number
+}
+
+export interface ChatMemorySummary {
+  chat_id: string
+  chat_name: string
+  count: number
+  used: number
+  limit: number
+}
+
 export interface MemoryData {
+  scope?: 'personal' | 'chat' | 'project'
+  target?: string
   entries: string[]
   used: number
   limit: number
   last_review: string
+  projects?: MemoryProject[]
+  chat_memories?: ChatMemorySummary[]
 }
 
 export interface Task {
@@ -165,6 +335,77 @@ export interface Task {
   anchor: string
   content: string
   created_by: string
+  last_run_at?: number
+  last_status?: string
+  last_error?: string
+  last_duration_ms?: number
+  run_count?: number
+}
+
+export interface TaskRun {
+  id: number
+  task_id: number
+  chat_id: string
+  chat: string
+  anchor: string
+  kind: string
+  content: string
+  status: string
+  started_at: number
+  finished_at: number
+  duration_ms: number
+  error: string
+  output_preview: string
+}
+
+export interface TodoItem {
+  id: number
+  title: string
+  detail: string
+  source_chat_id: string
+  source_chat_name: string
+  source_msg_id: string
+  source_anchor: string
+  source_sender: string
+  role: 'assigned_to_me' | 'my_commitment' | 'follow_up'
+  priority: 'high' | 'medium' | 'low'
+  due_text: string
+  due_at: number
+  status: 'pending_confirm' | 'open' | 'snoozed' | 'done' | 'ignored'
+  created_by: string
+  created_at: number
+  updated_at: number
+  completed_at: number
+}
+
+export interface TodosResponse {
+  items: TodoItem[]
+  counts: Record<string, number>
+}
+
+export interface WorkReport {
+  id: number
+  kind: 'daily' | 'weekly'
+  period_key: string
+  title: string
+  content: string
+  evidence: {
+    period_key?: string
+    start_at?: number
+    end_at?: number
+    message_count?: number
+    chats?: { chat_id: string; chat_name: string; count: number }[]
+    commits?: { repo: string; hash: string; author: string; time: string; subject: string }[]
+    done_todos?: { id: number; title: string; chat: string }[]
+    open_todos?: { id: number; title: string; status: string; due: string; chat: string }[]
+  }
+  status: 'draft' | 'sent'
+  target_chat_id: string
+  target_chat_name: string
+  sent_msg_id: string
+  created_at: number
+  updated_at: number
+  sent_at: number
 }
 
 export interface LoginSnapshot {

@@ -192,35 +192,91 @@ def cmd_send(args):
     if not text.strip() and not (args.image or args.file):
         print('没有要发送的内容', file=sys.stderr)
         return 1
-    client = LarkClient(LarkAuth(args.account))
     st = Storage(account_id=args.account)
     agent = _is_agent()
+    cfg = accounts.get_settings(args.account) if agent else {}
+    run_id = int(os.environ.get('LARKX_RUN_ID') or 0) if agent else 0
+    trigger_time = int(os.environ.get('LARKX_TRIGGER_TIME') or 0) if agent else 0
+    force = bool(getattr(args, 'force', False))
+
+    if agent and not force:
+        # 1. 回复前检查本人是否已人工介入或接管该会话
+        if cfg.get('pre_reply_human_check', True):
+            human_intervened = st.takeover_is_paused(args.chat_id) or (
+                trigger_time > 0 and st.has_human_reply_after(args.chat_id, trigger_time, anchor=args.root)
+            )
+            if human_intervened:
+                st.agent_run_mark_replied(run_id, status='skipped_human', error='发送前检测到本人已人工回复或接管')
+                print('已取消发送：检测到本人已在当前会话人工回复或接管，避免重复发送。')
+                return 0
+        # 2. 辅助审核模式: 保存为回复草稿, 等待本人在控制台确认后发送
+        if cfg.get('takeover_mode') == 'assist' and text.strip() and not (args.image or args.file):
+            draft_mentions = []
+            for item in (args.mention or []):
+                uid, _, name = item.partition(':')
+                if uid.strip().isdigit():
+                    draft_mentions.append({'user_id': uid.strip(), 'name': name.strip() or uid.strip()})
+            draft_id = st.draft_add(
+                chat_id=args.chat_id,
+                content=text,
+                anchor=args.root or '',
+                quote_id=args.quote or '',
+                markdown=bool(args.markdown),
+                mentions=draft_mentions,
+                trigger_sender=os.environ.get('LARKX_TRIGGER_SENDER') or '',
+                trigger_preview=os.environ.get('LARKX_TRIGGER_PREVIEW') or '',
+            )
+            st.agent_run_mark_replied(run_id, status='draft')
+            print(f'已保存回复草稿 #{draft_id}（辅助审核模式，等待在控制台确认后发送）')
+            return 0
+
+    try:
+        client = LarkClient(LarkAuth(args.account))
+    except Exception as e:
+        err = str(e)
+        st.send_failure_add(args.chat_id, err, content_preview=text[:200], anchor=args.root or '', source='agent' if agent else 'cli')
+        if agent:
+            st.agent_run_mark_replied(run_id, failed=True, error=err)
+        print(f'发送失败: {err}', file=sys.stderr)
+        return 1
+
     target = {'root_id': args.root, 'quote_id': args.quote}
+
+    def fail(err_msg: str):
+        st.send_failure_add(args.chat_id, err_msg, content_preview=text[:200], anchor=args.root or '', source='agent' if agent else 'cli')
+        if agent:
+            st.agent_run_mark_replied(run_id, failed=True, error=err_msg)
+        print(f'发送失败: {err_msg}', file=sys.stderr)
 
     def done(msg_id, content, msg_type, type_name) -> bool:
         if not msg_id:
-            print('发送失败', file=sys.stderr)
+            fail('服务端未返回消息 ID')
             return False
         st.save_sent(msg_id, args.chat_id, content, client.auth.user_id, root_id=args.root, msg_type=msg_type, msg_type_name=type_name)
         if agent:
             st.mark_agent_sent(msg_id, args.chat_id)
+            st.agent_run_mark_replied(run_id, failed=False)
         print(f'已发送 msg_id={msg_id}')
         return True
 
     if text.strip():
         # 回复署名只加在 agent 发的消息上
-        sig = (accounts.get_settings(args.account).get('reply_signature') or '').strip() if agent else ''
+        sig = (cfg.get('reply_signature') or '').strip() if agent else ''
         if sig:
             text = f'{text.rstrip()}\n\n{sig}'
         try:
             mentions = _parse_mentions(client, args.chat_id, args.mention)
         except ValueError as e:
-            print(str(e), file=sys.stderr)
+            fail(str(e))
             return 1
-        if args.markdown:
-            ok = done(client.send(args.chat_id, markdown=text, mentions=mentions, **target), plain_markdown(text), 2, 'POST')
-        else:
-            ok = done(client.send(args.chat_id, text=text, mentions=mentions, **target), text, 4, 'TEXT')
+        try:
+            if args.markdown:
+                ok = done(client.send(args.chat_id, markdown=text, mentions=mentions, **target), plain_markdown(text), 2, 'POST')
+            else:
+                ok = done(client.send(args.chat_id, text=text, mentions=mentions, **target), text, 4, 'TEXT')
+        except Exception as e:
+            fail(str(e))
+            return 1
         if not ok:
             return 1
     try:
@@ -232,8 +288,8 @@ def cmd_send(args):
             info = upload_file(client.auth, path)
             if not done(client.send(args.chat_id, file=info, **target), f'[文件] {info["name"]}', 3, 'FILE'):
                 return 1
-    except (OSError, UploadError) as e:
-        print(f'发送失败: {e}', file=sys.stderr)
+    except (OSError, UploadError, Exception) as e:
+        fail(str(e))
         return 1
     return 0
 
@@ -273,21 +329,27 @@ def cmd_forward(args):
 def cmd_memory(args):
     from . import memory
     account_id = accounts.normalize(args.account)
+    scope = (getattr(args, 'scope', None) or 'personal').strip().lower()
+    target = ''
+    if scope == 'chat':
+        target = (getattr(args, 'chat', None) or os.environ.get('LARKX_CHAT_ID') or '').strip()
+    elif scope == 'project':
+        target = (getattr(args, 'project', None) or '').strip()
     try:
         if args.action == 'add':
-            items = memory.add(account_id, ' '.join(args.args))
+            items = memory.add(account_id, ' '.join(args.args), scope=scope, target=target)
         elif args.action == 'edit':
             if len(args.args) < 2 or not args.args[0].isdigit():
                 print('用法: lark memory edit 编号 "新的内容"', file=sys.stderr)
                 return 1
-            items = memory.edit(account_id, int(args.args[0]), ' '.join(args.args[1:]))
+            items = memory.edit(account_id, int(args.args[0]), ' '.join(args.args[1:]), scope=scope, target=target)
         elif args.action == 'rm':
             if len(args.args) != 1 or not args.args[0].isdigit():
                 print('用法: lark memory rm 编号', file=sys.stderr)
                 return 1
-            items = memory.remove(account_id, int(args.args[0]))
+            items = memory.remove(account_id, int(args.args[0]), scope=scope, target=target)
         else:
-            items = memory.entries(account_id)
+            items = memory.entries(account_id, scope=scope, target=target)
     except memory.MemoryEditError as e:
         print(str(e), file=sys.stderr)
         return 1
@@ -295,7 +357,113 @@ def cmd_memory(args):
         print(f'{i}. {e}')
     if not items:
         print('(还没有记忆)')
-    print(memory.usage_text(items))
+    print(memory.usage_text(items, scope=scope))
+    return 0
+
+
+def cmd_todo(args):
+    from . import tasks as _tasks
+    st = Storage(account_id=args.account)
+    action = getattr(args, 'action', 'list') or 'list'
+    if action == 'add':
+        title = ' '.join(args.args).strip()
+        if not title:
+            print('请提供待办标题', file=sys.stderr)
+            return 1
+        due_at = 0
+        due_text = (args.due or '').strip()
+        if getattr(args, 'due_in', None):
+            try:
+                dt = _tasks.parse_in(args.due_in)
+                due_at = int(dt.timestamp())
+                if not due_text:
+                    due_text = dt.strftime('%Y-%m-%d %H:%M')
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                return 1
+        chat_id = (args.chat or os.environ.get('LARKX_CHAT_ID') or '').strip()
+        anchor = os.environ.get('LARKX_ANCHOR') or ''
+        msg_id = (getattr(args, 'msg', None) or os.environ.get('LARKX_TRIGGER_MSG_ID') or '').strip()
+        sender = (getattr(args, 'sender', None) or os.environ.get('LARKX_TRIGGER_SENDER') or '').strip()
+        status = 'pending_confirm' if getattr(args, 'pending', False) else 'open'
+        row = st.todo_add(
+            title=title, detail=args.detail or '', source_chat_id=chat_id,
+            source_msg_id=msg_id, source_anchor=anchor, source_sender=sender,
+            role=args.role or 'assigned_to_me', priority=args.priority or 'medium',
+            due_text=due_text, due_at=due_at, status=status,
+            created_by='agent' if _is_agent() else 'user',
+        )
+        print(f'已记录待办 #{row.id} [{row.status}]: {row.title}')
+        return 0
+    if action in ('done', 'ignore', 'open'):
+        if len(args.args) != 1 or not args.args[0].isdigit():
+            print(f'用法: lark todo {action} 编号', file=sys.stderr)
+            return 1
+        row = st.todo_update(int(args.args[0]), status='ignored' if action == 'ignore' else action)
+        if not row:
+            print(f'没有编号 {args.args[0]} 的待办', file=sys.stderr)
+            return 1
+        print(f'待办 #{row.id} 已更新为 {row.status}: {row.title}')
+        return 0
+    if action == 'rm':
+        if len(args.args) != 1 or not args.args[0].isdigit():
+            print('用法: lark todo rm 编号', file=sys.stderr)
+            return 1
+        if not st.todo_delete(int(args.args[0])):
+            print(f'没有编号 {args.args[0]} 的待办', file=sys.stderr)
+            return 1
+        print(f'已删除待办 #{args.args[0]}')
+        return 0
+    rows = st.todo_list(status=getattr(args, 'status', None))
+    for r in rows:
+        due = f' | 截止:{r.due_text}' if r.due_text else ''
+        src = f' | {r.source_chat_name}' if r.source_chat_name else ''
+        print(f'#{r.id}\t[{r.status}/{r.priority}]\t{r.title}{due}{src}')
+    if not rows:
+        print('(没有待办)')
+    return 0
+
+
+def cmd_report(args):
+    from . import reports
+    st = Storage(account_id=args.account)
+    action = getattr(args, 'action', 'list') or 'list'
+    if action == 'generate':
+        cfg = accounts.get_settings(args.account)
+        auth = LarkAuth(args.account)
+        ctx = reports.collect_report_context(st, cfg, auth.user_id, kind=args.kind)
+        md = reports.build_fallback_report(ctx['title'], ctx['evidence'])
+        row = st.report_add(ctx['kind'], ctx['period_key'], ctx['title'], md, evidence=ctx['evidence'])
+        print(f'已生成初稿 #{row.id} {row.title}')
+        print(row.content)
+        return 0
+    rows = st.report_list(kind=getattr(args, 'kind', None))
+    for r in rows:
+        print(f'#{r.id}\t[{r.kind}/{r.status}]\t{r.period_key}\t{r.title}')
+    if not rows:
+        print('(还没有工作报告)')
+    return 0
+
+
+def cmd_briefing(args):
+    st = Storage(account_id=args.account)
+    action = getattr(args, 'action', 'list') or 'list'
+    if action == 'save':
+        important = json.loads(args.important) if args.important else []
+        followups = json.loads(args.followups) if args.followups else []
+        row = st.briefing_add(
+            datetime.now().strftime('%Y-%m-%d'),
+            args.summary,
+            important_items=important if isinstance(important, list) else [],
+            followups=followups if isinstance(followups, list) else [],
+        )
+        print(f'已保存每日简报 #{row.id} ({row.date_key})')
+        return 0
+    rows = st.briefing_list(limit=7)
+    for r in rows:
+        print(f'#{r.id}\t{r.date_key}\t{r.summary[:120]}')
+    if not rows:
+        print('(还没有每日工作简报)')
     return 0
 
 
@@ -586,6 +754,7 @@ def main():
                    help='真正 @ 某人,可重复。正文里写到的「@名字」就地变成 @,没写到的放在最前面')
     p.add_argument('--image', action='append', default=[], metavar='PATH', help='发一张图片,可重复')
     p.add_argument('--file', action='append', default=[], metavar='PATH', help='发一个文件,可重复')
+    p.add_argument('--force', action='store_true', help='强制发送(跳过人工接管检查与草稿拦截)')
     p.set_defaults(fn=cmd_send)
     p = sub.add_parser('recall', parents=[acct], help='撤回一条自己发的消息')
     p.add_argument('msg_id')
@@ -595,16 +764,55 @@ def main():
     p.add_argument('--to', required=True, metavar='CHAT_ID', help='转发到哪个会话')
     p.add_argument('--merge', action='store_true', help='合并成一条聊天记录转发(消息要来自同一个会话)')
     p.set_defaults(fn=cmd_forward)
-    p = sub.add_parser('memory', parents=[acct], help='长期记忆:查看、添加、修改、删除条目')
-    p.set_defaults(fn=cmd_memory, action='list', args=[])
+    mem_scope = argparse.ArgumentParser(add_help=False)
+    mem_scope.add_argument('--scope', choices=['personal', 'chat', 'project'], default=argparse.SUPPRESS,
+                           help='记忆分类: personal=个人记忆 chat=群聊记忆 project=项目记忆')
+    mem_scope.add_argument('--chat', default=argparse.SUPPRESS, metavar='CHAT_ID', help='群聊记忆对应的会话 id')
+    mem_scope.add_argument('--project', default=argparse.SUPPRESS, metavar='PROJECT_ID', help='项目记忆对应的项目 id')
+    p = sub.add_parser('memory', parents=[acct, mem_scope], help='分层长期记忆:个人/群聊/项目')
+    p.set_defaults(fn=cmd_memory, action='list', args=[], scope='personal', chat='', project='')
     msub = p.add_subparsers(dest='action')
-    msub.add_parser('list', parents=[sub_acct], help='查看全部条目')
-    q = msub.add_parser('add', parents=[sub_acct], help='添加一条')
+    msub.add_parser('list', parents=[sub_acct, mem_scope], help='查看全部条目')
+    q = msub.add_parser('add', parents=[sub_acct, mem_scope], help='添加一条')
     q.add_argument('args', nargs='+', metavar='内容')
-    q = msub.add_parser('edit', parents=[sub_acct], help='修改第 N 条')
+    q = msub.add_parser('edit', parents=[sub_acct, mem_scope], help='修改第 N 条')
     q.add_argument('args', nargs='+', metavar='编号 内容')
-    q = msub.add_parser('rm', parents=[sub_acct], help='删除第 N 条')
+    q = msub.add_parser('rm', parents=[sub_acct, mem_scope], help='删除第 N 条')
     q.add_argument('args', nargs=1, metavar='编号')
+    p = sub.add_parser('todo', parents=[acct], help='智能待办中心:查看、添加、完成、忽略、删除')
+    p.set_defaults(fn=cmd_todo, action='list', args=[], status='all')
+    tdsub = p.add_subparsers(dest='action')
+    q = tdsub.add_parser('list', parents=[sub_acct], help='查看待办')
+    q.add_argument('--status', default='all', choices=['all', 'pending_confirm', 'open', 'snoozed', 'done', 'ignored'])
+    q = tdsub.add_parser('add', parents=[sub_acct], help='添加待办')
+    q.add_argument('args', nargs='+', metavar='标题')
+    q.add_argument('--detail', default='')
+    q.add_argument('--role', default='assigned_to_me', choices=['assigned_to_me', 'my_commitment', 'follow_up'])
+    q.add_argument('--priority', default='medium', choices=['high', 'medium', 'low'])
+    q.add_argument('--due', default='', help='截止时间描述')
+    q.add_argument('--due-in', dest='due_in', default='', help='多久后提醒,如 2h、1d')
+    q.add_argument('--chat', default='')
+    q.add_argument('--msg', default='')
+    q.add_argument('--sender', default='')
+    q.add_argument('--pending', action='store_true', help='标记为待本人确认')
+    for act_name, help_txt in (('done', '标记完成'), ('open', '确认/重新打开'), ('ignore', '忽略待办'), ('rm', '删除待办')):
+        q = tdsub.add_parser(act_name, parents=[sub_acct], help=help_txt)
+        q.add_argument('args', nargs=1, metavar='编号')
+    p = sub.add_parser('report', parents=[acct], help='工作日报/周报')
+    p.set_defaults(fn=cmd_report, action='list', kind=None)
+    rsub = p.add_subparsers(dest='action')
+    q = rsub.add_parser('list', parents=[sub_acct], help='查看历史报告')
+    q.add_argument('--kind', choices=['daily', 'weekly'], default=None)
+    q = rsub.add_parser('generate', parents=[sub_acct], help='基于本地聊天与 Git 提交生成报告初稿')
+    q.add_argument('--kind', choices=['daily', 'weekly'], default='daily')
+    p = sub.add_parser('briefing', parents=[acct], help='每日工作简报')
+    p.set_defaults(fn=cmd_briefing, action='list')
+    bsub = p.add_subparsers(dest='action')
+    bsub.add_parser('list', parents=[sub_acct], help='查看近期每日简报')
+    q = bsub.add_parser('save', parents=[sub_acct], help='保存一条每日简报')
+    q.add_argument('--summary', required=True)
+    q.add_argument('--important', default='[]')
+    q.add_argument('--followups', default='[]')
     p = sub.add_parser('task', parents=[acct], help='定时任务:到点后交给 agent 处理')
     p.set_defaults(fn=cmd_task, action='list', args=[])
     tsub = p.add_subparsers(dest='action')
@@ -667,7 +875,7 @@ def main():
     if extra:
         # 消息内容是可变长的位置参数,写在选项后面时(lark send c1 -m "内容")argparse 会把它当成多余参数,这里接回去。
         # 只有长得像选项名的(--foo、-x)才算写错;「- 列表项」「-5 度」这种是正文
-        target = {cmd_send: 'text', cmd_task: 'args', cmd_memory: 'args'}.get(getattr(args, 'fn', None))
+        target = {cmd_send: 'text', cmd_task: 'args', cmd_memory: 'args', cmd_todo: 'args'}.get(getattr(args, 'fn', None))
         if not target or any(_OPTION_LIKE.fullmatch(x) for x in extra):
             parser.error('unrecognized arguments: ' + ' '.join(extra))
         setattr(args, target, list(getattr(args, target) or []) + extra)

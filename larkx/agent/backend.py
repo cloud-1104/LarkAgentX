@@ -60,7 +60,8 @@ def _kill_tree(proc):
 class AgentBackend:
     name = 'base'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
+                  extra_env: dict=None, on_proc=None) -> str:
         raise NotImplementedError
 
     def reset_session(self, session_key: str):
@@ -69,6 +70,9 @@ class AgentBackend:
     def session_started(self, session_key: str) -> bool:
         """这个会话的 agent 上下文是否已经建立(第一轮成功跑完过)。"""
         return True
+
+    def last_result(self, session_key: str) -> dict:
+        return {'status': 'success', 'error': ''}
 
 
 class CliBackend(AgentBackend):
@@ -83,6 +87,7 @@ class CliBackend(AgentBackend):
             from ..storage import Storage
             storage = Storage(account_id=self.account_id)
         self.storage = storage
+        self._last_results = {}
         if self.account_id == accounts.DEFAULT_ID:
             self._migrate_json_sessions()
 
@@ -140,16 +145,25 @@ class CliBackend(AgentBackend):
         """返回 (给日志用的文本, 需要持久化的 agent session id;拿不到则为空)"""
         raise NotImplementedError
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
+    def last_result(self, session_key: str) -> dict:
+        return dict(self._last_results.get(session_key) or {'status': 'success', 'error': ''})
+
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
+                  extra_env: dict=None, on_proc=None) -> str:
+        self._last_results[session_key] = {'status': 'running', 'error': ''}
         skey = self._key(session_key)
         sess = self._session(skey, chat_id, anchor)
         exe = shutil.which(self.binary)
         if not exe:
-            self.log.error(f'未找到 {self.binary} CLI,请确认已安装并在 PATH 中')
+            err = f'未找到 {self.binary} CLI,请确认已安装并在 PATH 中'
+            self._last_results[session_key] = {'status': 'failed', 'error': err}
+            self.log.error(err)
             return ''
         workdir = self.cfg.get('workdir') or None
         if workdir and not os.path.isdir(workdir):
-            self.log.error(f'agent 工作目录不存在: {workdir}')
+            err = f'agent 工作目录不存在: {workdir}'
+            self._last_results[session_key] = {'status': 'failed', 'error': err}
+            self.log.error(err)
             return ''
         image_paths = [p for p in (images or []) if p and os.path.isfile(p)]
         args = [exe] + self.build_args(sess, images=image_paths)
@@ -158,6 +172,9 @@ class CliBackend(AgentBackend):
         # 告诉 agent 里调用的 lark 命令:这是 agent 发的(加署名、标记),在哪个会话里(定时任务记到这个会话)
         env = {**os.environ, 'PATH': _agent_path(), 'LARKX_AGENT': '1', 'LARKX_ACCOUNT': self.account_id,
                'LARKX_CHAT_ID': chat_id or '', 'LARKX_ANCHOR': anchor or ''}
+        for k, v in (extra_env or {}).items():
+            if v is not None:
+                env[str(k)] = str(v)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -170,8 +187,12 @@ class CliBackend(AgentBackend):
                 start_new_session=True,     # 非 Windows: 自成一个进程组,结束时整组杀掉(Windows 上忽略)
             )
         except FileNotFoundError:
-            self.log.error(f'未找到 {self.binary} CLI,请确认已安装并在 PATH 中')
+            err = f'未找到 {self.binary} CLI,请确认已安装并在 PATH 中'
+            self._last_results[session_key] = {'status': 'failed', 'error': err}
+            self.log.error(err)
             return ''
+        if callable(on_proc):
+            on_proc(proc)
         timeout = int(self.cfg.get('agent_timeout') or 0) or None
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(self.format_input(prompt)), timeout)
@@ -179,23 +200,32 @@ class CliBackend(AgentBackend):
             _kill_tree(proc)
             await proc.wait()
             self._abandon_first_turn(skey, sess, chat_id, anchor)
-            self.log.error(f'agent 超过 {timeout}s 未返回,已终止 [{session_key}]')
+            err = f'agent 超过 {timeout}s 未返回,已终止'
+            self._last_results[session_key] = {'status': 'timeout', 'error': err}
+            self.log.error(f'{err} [{session_key}]')
             return ''
         except asyncio.CancelledError:
             # /stop 打断或账号被停掉: 别留下无人收尾的 agent 进程
             _kill_tree(proc)
             self._abandon_first_turn(skey, sess, chat_id, anchor)
+            self._last_results[session_key] = {'status': 'cancelled', 'error': '已打断或取消'}
             raise
+        finally:
+            if callable(on_proc):
+                on_proc(None)
         out = stdout.decode('utf-8', errors='replace').strip()
         if proc.returncode != 0:
             err = stderr.decode('utf-8', errors='replace').strip()
-            self.log.error(f'agent 返回非零({proc.returncode}): {err[-500:]}')
+            msg_err = f'agent 返回非零({proc.returncode}): {err[-500:]}'
+            self._last_results[session_key] = {'status': 'failed', 'error': msg_err}
+            self.log.error(msg_err)
             self._abandon_first_turn(skey, sess, chat_id, anchor)
             return ''
         text, agent_sid = self.parse(out, sess)
         if agent_sid and ((not sess['started']) or agent_sid != sess['id']):
             self.storage.session_upsert(skey, chat_id, anchor, agent_sid, True)
         self.storage.session_touch(skey)
+        self._last_results[session_key] = {'status': 'success', 'error': ''}
         return text
 
     def _abandon_first_turn(self, skey: str, sess: dict, chat_id: str, anchor: str):
@@ -434,7 +464,8 @@ def list_models(backend_name: str) -> dict:
 class NullBackend(AgentBackend):
     name = 'none'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None) -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', images: list=None,
+                  extra_env: dict=None, on_proc=None) -> str:
         return ''
 
 

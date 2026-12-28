@@ -7,7 +7,12 @@ from fastapi.responses import Response
 
 from ..auth import AuthExpired
 from .manager import Manager, NotFound
-from .schemas import AccountCreate, AddAccount, ChatAgentIn, ChatPromptIn, CookieLogin, HistoryIn, LoginStart, MemoryIn, ResetIn, SendIn, SettingsIn
+from .schemas import (
+    AccountCreate, AddAccount, ChatAgentIn, ChatProjectsIn, ChatPromptIn, CookieLogin,
+    DraftSendIn, DraftUpdateIn, HistoryIn, LoginStart, MemoryIn, MissedDismissIn,
+    ProjectCreateIn, ProjectUpdateIn, ReportGenerateIn, ReportSendIn, ReportUpdateIn,
+    ResetIn, SendIn, SessionInterruptIn, SettingsIn, TakeoverPauseIn, TodoCreateIn, TodoUpdateIn,
+)
 
 _CURSOR = re.compile(r'^(\d+)_(\d+)$')
 _IDENT = r'^[A-Za-z0-9_-]{1,64}$'
@@ -28,6 +33,18 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     @r.get('/update')
     async def update(refresh: bool = False):
         return await asyncio.to_thread(mgr.check_update, refresh)
+
+    @r.post('/update/download')
+    async def update_download():
+        return await asyncio.to_thread(mgr.start_update_download)
+
+    @r.get('/update/status')
+    async def update_status():
+        return mgr.update_status()
+
+    @r.post('/update/apply')
+    async def update_apply():
+        return await asyncio.to_thread(mgr.apply_update)
 
     @r.get('/runtimes')
     async def runtimes():
@@ -152,6 +169,50 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     async def chat_reset(account_id: str, chat_id: str, body: ResetIn = None):
         return mgr.reset_session(account_id, chat_id, body.anchor if body else '')
 
+    @r.get('/accounts/{account_id}/chats/{chat_id}/takeover')
+    async def get_chat_takeover(account_id: str, chat_id: str):
+        return mgr.get_takeover(account_id, chat_id)
+
+    @r.put('/accounts/{account_id}/chats/{chat_id}/takeover')
+    async def put_chat_takeover(account_id: str, chat_id: str, body: TakeoverPauseIn):
+        return mgr.set_takeover(account_id, chat_id, body.pause_minutes, body.reason)
+
+    @r.put('/accounts/{account_id}/chats/{chat_id}/projects')
+    async def put_chat_projects(account_id: str, chat_id: str, body: ChatProjectsIn):
+        return await asyncio.to_thread(mgr.set_chat_projects, account_id, chat_id, body.project_ids)
+
+    @r.post('/accounts/{account_id}/sessions/interrupt')
+    async def interrupt_session(account_id: str, body: SessionInterruptIn):
+        return await asyncio.to_thread(mgr.interrupt_session, account_id, body.session_key)
+
+    @r.delete('/accounts/{account_id}/send-failures/{failure_id}')
+    async def remove_send_failure(account_id: str, failure_id: int):
+        return mgr.remove_send_failure(account_id, failure_id)
+
+    @r.post('/accounts/{account_id}/missed/dismiss')
+    async def dismiss_missed(account_id: str, body: MissedDismissIn):
+        return mgr.dismiss_missed(account_id, body.msg_id, body.chat_id)
+
+    @r.post('/accounts/{account_id}/antiloop/{chat_id}/reset')
+    async def reset_antiloop(account_id: str, chat_id: str):
+        return mgr.reset_antiloop(account_id, chat_id)
+
+    @r.get('/accounts/{account_id}/drafts')
+    async def list_drafts(account_id: str, status: str = 'pending', chat_id: Optional[str] = None):
+        return mgr.drafts(account_id, status=status, chat_id=chat_id)
+
+    @r.put('/accounts/{account_id}/drafts/{draft_id}')
+    async def update_draft(account_id: str, draft_id: int, body: DraftUpdateIn):
+        return mgr.update_draft(account_id, draft_id, body.content)
+
+    @r.post('/accounts/{account_id}/drafts/{draft_id}/send')
+    async def send_draft(account_id: str, draft_id: int, body: Optional[DraftSendIn] = None):
+        return await asyncio.to_thread(mgr.send_draft, account_id, draft_id, body.content if body else None)
+
+    @r.delete('/accounts/{account_id}/drafts/{draft_id}')
+    async def discard_draft(account_id: str, draft_id: int):
+        return mgr.discard_draft(account_id, draft_id)
+
     @r.get('/accounts/{account_id}/people')
     async def people(account_id: str, q: str = Query('', max_length=50), ids: str = Query('', max_length=4000)):
         """q: 按名字搜人;ids: 逗号分隔的 user_id,取名字。"""
@@ -163,28 +224,98 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
             raise ValueError(f'搜索失败: {e}')
 
     @r.get('/accounts/{account_id}/memory')
-    async def get_memory(account_id: str):
-        return mgr.memory(account_id)
+    async def get_memory(account_id: str, scope: str = 'personal', target: str = ''):
+        return mgr.memory(account_id, scope=scope, target=target)
 
     @r.post('/accounts/{account_id}/memory')
     async def add_memory(account_id: str, body: MemoryIn):
-        return await asyncio.to_thread(mgr.memory_change, account_id, 'add', text=body.text)
+        return await asyncio.to_thread(mgr.memory_change, account_id, 'add', text=body.text, scope=body.scope, target=body.target)
 
-    @r.put('/accounts/{account_id}/memory/{n}')
-    async def edit_memory(account_id: str, n: int, body: MemoryIn):
-        return await asyncio.to_thread(mgr.memory_change, account_id, 'edit', n=n, text=body.text)
+    @r.get('/accounts/{account_id}/memory/projects')
+    async def list_memory_projects(account_id: str):
+        return mgr.memory_projects(account_id)
 
-    @r.delete('/accounts/{account_id}/memory/{n}')
-    async def remove_memory(account_id: str, n: int):
-        return await asyncio.to_thread(mgr.memory_change, account_id, 'rm', n=n)
+    @r.post('/accounts/{account_id}/memory/projects')
+    async def create_memory_project(account_id: str, body: ProjectCreateIn):
+        return await asyncio.to_thread(mgr.create_memory_project, account_id, body.name, body.description, body.chats)
+
+    @r.put('/accounts/{account_id}/memory/projects/{project_id}')
+    async def update_memory_project(account_id: str, project_id: str, body: ProjectUpdateIn):
+        return await asyncio.to_thread(mgr.update_memory_project, account_id, project_id, body.name, body.description, body.chats)
+
+    @r.delete('/accounts/{account_id}/memory/projects/{project_id}')
+    async def delete_memory_project(account_id: str, project_id: str):
+        return await asyncio.to_thread(mgr.delete_memory_project, account_id, project_id)
 
     @r.post('/accounts/{account_id}/memory/review')
     async def review_memory(account_id: str):
         return await asyncio.to_thread(mgr.memory_review, account_id)
 
+    @r.put('/accounts/{account_id}/memory/{n}')
+    async def edit_memory(account_id: str, n: int, body: MemoryIn):
+        return await asyncio.to_thread(mgr.memory_change, account_id, 'edit', n=n, text=body.text, scope=body.scope, target=body.target)
+
+    @r.delete('/accounts/{account_id}/memory/{n}')
+    async def remove_memory(account_id: str, n: int, scope: str = 'personal', target: str = ''):
+        return await asyncio.to_thread(mgr.memory_change, account_id, 'rm', n=n, scope=scope, target=target)
+
+    @r.get('/accounts/{account_id}/briefings')
+    async def list_briefings(account_id: str, limit: int = Query(14, ge=1, le=100)):
+        return mgr.briefings(account_id, limit=limit)
+
+    @r.get('/accounts/{account_id}/todos')
+    async def list_todos(account_id: str, status: str = 'all', role: str = 'all'):
+        return mgr.todos(account_id, status=status, role=role)
+
+    @r.post('/accounts/{account_id}/todos')
+    async def create_todo(account_id: str, body: TodoCreateIn):
+        return mgr.create_todo(account_id, body.model_dump())
+
+    @r.post('/accounts/{account_id}/todos/extract')
+    async def extract_todos(account_id: str):
+        return await asyncio.to_thread(mgr.extract_todos, account_id)
+
+    @r.put('/accounts/{account_id}/todos/{todo_id}')
+    async def update_todo(account_id: str, todo_id: int, body: TodoUpdateIn):
+        return mgr.update_todo(account_id, todo_id, body.model_dump(exclude_none=True))
+
+    @r.delete('/accounts/{account_id}/todos/{todo_id}')
+    async def delete_todo(account_id: str, todo_id: int):
+        return mgr.delete_todo(account_id, todo_id)
+
+    @r.get('/accounts/{account_id}/reports')
+    async def list_reports(account_id: str, kind: str = 'all'):
+        return mgr.list_reports(account_id, kind=kind)
+
+    @r.post('/accounts/{account_id}/reports/generate')
+    async def generate_report(account_id: str, body: Optional[ReportGenerateIn] = None):
+        return await asyncio.to_thread(mgr.generate_report, account_id, body.kind if body else 'daily')
+
+    @r.put('/accounts/{account_id}/reports/{report_id}')
+    async def update_report(account_id: str, report_id: int, body: ReportUpdateIn):
+        return mgr.update_report(account_id, report_id, title=body.title, content=body.content)
+
+    @r.post('/accounts/{account_id}/reports/{report_id}/send')
+    async def send_report(account_id: str, report_id: int, body: ReportSendIn):
+        return await asyncio.to_thread(mgr.send_report, account_id, report_id, body.chat_id, body.content)
+
+    @r.delete('/accounts/{account_id}/reports/{report_id}')
+    async def delete_report(account_id: str, report_id: int):
+        return mgr.delete_report(account_id, report_id)
+
     @r.get('/accounts/{account_id}/tasks')
     async def list_tasks(account_id: str):
         return mgr.tasks(account_id)
+
+    @r.get('/accounts/{account_id}/tasks/runs')
+    async def list_task_runs(account_id: str, task_id: Optional[str] = None, limit: int = Query(50, ge=1, le=200)):
+        tid = None
+        if task_id is not None and task_id.strip() != '':
+            try:
+                tid = int(task_id)
+            except ValueError:
+                raise ValueError(f'无效的任务 ID: {task_id}')
+        return mgr.task_runs(account_id, task_id=tid, limit=limit)
 
     @r.delete('/accounts/{account_id}/tasks/{task_id}')
     async def remove_task(account_id: str, task_id: int):
