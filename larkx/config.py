@@ -41,7 +41,7 @@ DEFAULTS = {
     "anti_loop_window_seconds": 300,
     "anti_loop_cooldown_seconds": 600,
     "anti_loop_chat_max_replies": 12,
-    "anti_loop_ai_markers": ["数字分身", "AI助理", "AI 助理", "AI助手", "AI 助手", "🤖"],
+    "anti_loop_ai_markers": ["数字分身", "AI助理", "AI 助理", "AI助手", "AI 助手", "AI回复", "-bot", "🤖"],
     "stuck_threshold_seconds": 180,
     "daily_report_at": "",
     "weekly_report_day": 4,

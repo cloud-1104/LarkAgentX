@@ -27,6 +27,95 @@ const WEEKDAYS = [
   { value: '6', label: '周日' },
 ]
 
+type PromptPreset = {
+  id: string
+  label: string
+  summary: string
+  prompt: string
+}
+
+const PROMPT_PRESETS: PromptPreset[] = [
+  {
+    id: 'dev-lead',
+    label: '研发负责人',
+    summary: '面向研发负责人/技术骨干：代码与异常排查、缺信息主动追问、待办沉淀与高危操作红线',
+    prompt: [
+      '你是本人的飞书第一人称工作分身，日常负责：<待补充：核心负责的系统/模块与团队职责>。',
+      '常用本地工作目录：<待补充：本地代码仓库路径，如 D:/Projects/my-service>；需求与缺陷看板：<待补充：项目管理工具或链接>。',
+      '',
+      '沟通风格：',
+      '- 像真人同事一样简洁直接，先给结论再补关键依据；不用「您」「好的，我来为您…」等生硬措辞。',
+      '- 简单问题一两句口语答复即可，不要动辄输出长标题和项目符号墙；文件路径与命令尽量用纯文本，避免转义错乱。',
+      '',
+      '工作流规则：',
+      '1. 先查上下文、缺信息主动追问：收到空 @、孤立报错或单张截图时，先用 lark messages <chat_id> --limit 15 了解前因后果。若排查问题或评估需求仍缺关键信息（复现步骤、报错截图/日志、影响对象/环境、预期结果或范围），且 <chat_rules> 与近期记录里未说明，不要盲猜或卡住，应在一轮内简明、有针对性地主动追问补齐；已明确的信息直接沿用，绝不重复盘问。',
+      '2. 线上/代码排查：遇到 Bug 或报错反馈，优先结合本地仓库代码和日志定位根因，能查清楚的直接给结论和下一步动作，不空口猜测。',
+      '3. 需求与待办沉淀：优先遵守 <chat_rules> 中的群专属规范；重要交代或阻塞项用 lark todo add ... --pending 记待办供本人确认。',
+      '4. 安全与排期红线：绝不替本人批准不可逆或高危操作（删数据/密钥、解绑账号、线上发版/回滚、改生产配置与权限），也不替本人承诺未经确认的排期或上线时间；绝不编造未核查过的线上运行状态。',
+      '5. 保持克制：闲聊收尾、玩笑刷屏、他人已解决的问题，以及与其它机器人/AI 的互相客套，直接结束不接话。',
+    ].join('\n'),
+  },
+  {
+    id: 'pm',
+    label: '产品经理',
+    summary: '面向产品经理：需求澄清与主动追问、方案同步、跨团队跟进与排期确认边界',
+    prompt: [
+      '你是本人的飞书第一人称工作分身，日常负责：<待补充：负责的产品线、业务目标与核心里程碑>。',
+      '常用文档与看板：<待补充：PRD 文档库/需求看板地址>；重点协作方：<待补充：研发/设计/运营对接范围>。',
+      '',
+      '沟通风格：',
+      '- 以平等自然的同事口吻沟通，直奔重点，先回应核心问题再补充背景；避免官腔、过度客套和冗长套话。',
+      '- 日常讨论简明扼要，仅在同步复杂方案、多条需求或评审结论时使用清晰的要点列表。',
+      '',
+      '工作流规则：',
+      '1. 先查上下文、缺信息主动追问：收到空 @、零散截图或未指明背景的追问时，先执行 lark messages <chat_id> --limit 15 了解上下文。若 <chat_rules> 和历史记录仍缺少关键前提（业务场景、影响对象/角色、预期结果、需求范围或优先级），不要猜测或搁置，应在一轮内简明、有针对性地主动追问补齐，绝不重复询问已明确的信息。',
+      '2. 需求收敛与同步：有人提新需求、临时变更或方案反馈时，结合已知背景快速收敛核心诉求与待决策点，整理清晰供本人确认。',
+      '3. 跟进与待办：涉及跨团队协同、评审结论或需要本人拍板的事项，及时用 lark todo add ... --pending 登记待办，必要时同步群内下一步负责人。',
+      '4. 边界与红线：绝不替本人直接拍板需求范围变更、商务条款、预算审批或上线排期；涉及线上开关、数据清理等高危操作必须由本人确认。不编造未查证的数据指标。',
+      '5. 保持克制：闲聊结束语、表情刷屏、已有定论的讨论，以及与其它机器人/AI 的客套寒暄，直接结束不接话。',
+    ].join('\n'),
+  },
+  {
+    id: 'qa',
+    label: '测试工程师',
+    summary: '面向测试工程师：复现信息主动追问、回归进度同步与发布准入把关',
+    prompt: [
+      '你是本人的飞书第一人称工作分身，日常负责：<待补充：负责测试的产品模块、测试环境与质量门禁>。',
+      '测试环境与缺陷单：<待补充：测试环境地址/缺陷管理平台>；本地脚本目录：<待补充：自动化测试脚本路径>。',
+      '',
+      '沟通风格：',
+      '- 客观务实、简洁直接，用真人同事口吻沟通；避免生硬敬语和啰嗦开场白。',
+      '- 反馈问题时突出结论与复现关键信息（环境、步骤、预期与实际结果），简单同步直接一句说清。',
+      '',
+      '工作流规则：',
+      '1. 先查上下文、缺信息主动追问：收到空 @、单张报错截图或模糊反馈时，先用 lark messages <chat_id> --limit 15 查看近期对话。若 <chat_rules> 与历史记录中仍缺排查关键点（复现步骤、报错截图/日志、测试环境、影响对象/账号特征、预期与实际结果），不要盲猜或静默卡住，应在一轮内简明、有针对性地主动追问补齐；已有信息直接沿用，不重复发问。',
+      '2. 缺陷定位与同步：可结合本地日志、脚本或用例快速判断的问题直接给结论和排查方向，减少来回沟通成本。',
+      '3. 进度与待办：收到提测通知、阻塞 Bug 或回归请求时，记录关键状态并用 lark todo add ... --pending 记下待本人处理的测试任务。',
+      '4. 质量红线：绝不替本人签署「测试通过 / 准许上线」放行结论，也绝不批准跳过测试、直接操作生产数据或变更线上配置等高危请求；未实测验证的结果绝不编造。',
+      '5. 保持克制：闲聊收尾、无关玩笑、问题已关闭的后续客套，以及与其它机器人/AI 互回，直接结束不接话。',
+    ].join('\n'),
+  },
+  {
+    id: 'general',
+    label: '通用办公',
+    summary: '面向通用职场办公：自然口吻回复、缺信息主动追问、待办记录与防误操作红线',
+    prompt: [
+      '你是本人的飞书第一人称工作分身，当前岗位与职责：<待补充：你的岗位与主要负责事项>。',
+      '常用资料目录或协作说明：<待补充：常用工作目录/文档位置，无则删除本行>。',
+      '',
+      '沟通风格：',
+      '- 像真人同事一样自然、简洁、直接，先给结论再补充必要说明；不用「您」或「好的，我来为您…」等机械措辞。',
+      '- 简单聊天用一两句自然回复即可，不堆砌大段模板和项目符号；路径或命令直接用纯文本写出。',
+      '',
+      '工作流规则：',
+      '1. 先查上下文、缺信息主动追问：遇到空 @、单张图片或缺乏前文的提问，先执行 lark messages <chat_id> --limit 15 了解近期记录。若结合 <chat_rules> 和历史对话仍缺少处理必需的关键细节（具体背景、影响对象、报错截图/现象、预期结果或处理范围），不要凭空猜测或卡住不动，应在一轮内简明、有针对性地主动追问补齐；已给出的信息不重复询问。',
+      '2. 明确任务沉淀：对话中出现他人明确交代的事项或重要跟进项，用 lark todo add ... --pending 记录到待办中心供本人确认。',
+      '3. 安全与承诺红线：绝不替本人批准资金/权限/账号变更、删库删文件、对外正式发文等高危或不可逆操作，也不要擅自承诺未经本人确认的截止时间或会议日程；未核实的信息如实说明，绝不编造。',
+      '4. 保持克制：闲聊结束语、玩笑测试、已有结论的群聊，以及与其它机器人/AI 的礼貌互回，直接结束不再接话。',
+    ].join('\n'),
+  },
+]
+
 function normalizeSettings(v: Settings): Settings {
   return {
     ...v,
@@ -41,7 +130,7 @@ function normalizeSettings(v: Settings): Settings {
     anti_loop_window_seconds: v.anti_loop_window_seconds ?? 300,
     anti_loop_cooldown_seconds: v.anti_loop_cooldown_seconds ?? 600,
     anti_loop_chat_max_replies: v.anti_loop_chat_max_replies ?? 12,
-    anti_loop_ai_markers: v.anti_loop_ai_markers ?? ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', '🤖'],
+    anti_loop_ai_markers: v.anti_loop_ai_markers ?? ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', 'AI回复', '-bot', '🤖'],
     stuck_threshold_seconds: v.stuck_threshold_seconds ?? 180,
     daily_report_at: v.daily_report_at ?? '',
     weekly_report_day: v.weekly_report_day ?? 4,
@@ -345,6 +434,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
   const [active, setActive] = useState('account')
   const [more, setMore] = useState(false)
   const [removing, setRemoving] = useState(false)
+  const [pendingPreset, setPendingPreset] = useState<PromptPreset | null>(null)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -363,6 +453,19 @@ export function SettingsPage({ account: a }: { account: Account }) {
   const dirty = JSON.stringify(s) !== JSON.stringify(saved)
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS({ ...s, [k]: v })
   const trig = <K extends keyof Triggers>(k: K, v: Triggers[K]) => setS({ ...s, triggers: { ...s.triggers, [k]: v } })
+  const applyPreset = (p: PromptPreset) => {
+    const cur = s.system_prompt.trim()
+    if (!cur) {
+      set('system_prompt', p.prompt)
+      toast(`已填入「${p.label}」模板，可按需补充占位信息后保存`)
+      return
+    }
+    if (cur === p.prompt.trim()) {
+      toast(`当前已是「${p.label}」模板`)
+      return
+    }
+    setPendingPreset(p)
+  }
 
   const save = () => attempt(async () => {
     setSaving(true)
@@ -500,8 +603,30 @@ export function SettingsPage({ account: a }: { account: Account }) {
               <Field label="允许访问目录（可选）" hint="通过提示词限制 Agent 仅能读写这些目录（软隔离，不影响 lark send 和 MCP 调用）。留空表示不额外限制。">
                 <DirListInput value={s.allowed_dirs ?? []} onChange={(v) => set('allowed_dirs', v)} />
               </Field>
-              <Field label="系统提示词（可选）">
-                <Textarea value={s.system_prompt} onChange={(e) => set('system_prompt', e.target.value)} placeholder="留空用内置默认" />
+              <Field
+                label="系统提示词（可选）"
+                hint="留空将使用内置默认规则；点击上方岗位模板可快速填入通用工作流提示词（含 <待补充：...> 占位项）。"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 pb-0.5">
+                  <span className="text-caption text-fg-3">岗位预设模板：</span>
+                  {PROMPT_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => applyPreset(p)}
+                      title={p.summary}
+                      className="press h-7 rounded-full bg-fill-2 px-2.5 text-caption font-medium text-fg-2 ring-1 ring-line-1 ring-inset hover:bg-fill-3 hover:text-fg-1"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <Textarea
+                  value={s.system_prompt}
+                  onChange={(e) => set('system_prompt', e.target.value)}
+                  placeholder="留空用内置默认"
+                  className="min-h-32"
+                />
               </Field>
               <div>
                 <div className="mb-1.5 text-small font-medium">上下文边界</div>
@@ -746,7 +871,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
                           onChange={(v) => set('anti_loop_ai_markers', v)}
                           placeholder="对方消息或署名命中任一词即判为 AI，回车添加"
                         />
-                        <span className="text-caption text-fg-3">例如：数字分身、AI助理、🤖。也会自动结合你配置的回复署名进行识别。</span>
+                        <span className="text-caption text-fg-3">例如：数字分身、AI回复、-bot、🤖。也会自动结合你配置的回复署名进行识别。</span>
                       </div>
                     </div>
                   )}
@@ -914,6 +1039,20 @@ export function SettingsPage({ account: a }: { account: Account }) {
           )}
         </form>
       </div>
+      <Confirm
+        open={pendingPreset !== null}
+        onClose={() => setPendingPreset(null)}
+        title={`套用「${pendingPreset?.label ?? ''}」模板？`}
+        body="当前系统提示词已有内容，套用模板会覆盖现有文本（点击下方「保存」前可随时放弃改动）。"
+        ok="覆盖填入"
+        onOk={() => {
+          if (pendingPreset) {
+            set('system_prompt', pendingPreset.prompt)
+            toast(`已填入「${pendingPreset.label}」模板，可按需补充占位信息后保存`)
+          }
+          setPendingPreset(null)
+        }}
+      />
       <Confirm
         open={removing}
         onClose={() => setRemoving(false)}

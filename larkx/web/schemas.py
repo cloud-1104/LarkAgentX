@@ -75,7 +75,7 @@ class SettingsIn(BaseModel):
     anti_loop_window_seconds: int = Field(300, ge=30, le=3600)
     anti_loop_cooldown_seconds: int = Field(600, ge=30, le=86400)
     anti_loop_chat_max_replies: int = Field(12, ge=2, le=100)
-    anti_loop_ai_markers: List[str] = Field(default_factory=lambda: ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', '🤖'], max_length=50)
+    anti_loop_ai_markers: List[str] = Field(default_factory=lambda: ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', 'AI回复', '-bot', '🤖'], max_length=50)
     # Agent 执行卡住判定阈值(秒)
     stuck_threshold_seconds: int = Field(180, ge=30, le=7200)
     # 自动日报/周报

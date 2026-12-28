@@ -27,11 +27,12 @@ from sqlalchemy import inspect as sa_inspect
 
 from larkx import accounts, cli, config, memory, reports
 from larkx.agent.antiloop import LoopGuard
-from larkx.agent.dispatcher import AgentDispatcher
+from larkx.agent.dispatcher import INSTRUCTIONS, AgentDispatcher
 from larkx.storage import Storage
 from larkx.storage.models import AgentRun
 from larkx.web import create_app, updater
 from larkx.web.manager import Manager
+from larkx.web.schemas import SettingsIn
 
 
 class _AsgiResponse:
@@ -601,6 +602,59 @@ class AntiLoopGuardTests(IsolatedTestCase):
         self.assertTrue(guard.is_likely_ai({'content': '收到\n\n—— 小蓝分身'}))
         self.assertTrue(guard.is_likely_ai({'content': '普通文本', 'is_bot': True}))
         self.assertFalse(guard.is_likely_ai({'content': '下午两点会议室302碰一下方案'}))
+
+    def test_ai_marker_bot_boundaries_and_no_false_positives(self):
+        expected_defaults = ['数字分身', 'AI助理', 'AI 助理', 'AI助手', 'AI 助手', 'AI回复', '-bot', '🤖']
+        self.assertEqual(config.DEFAULTS['anti_loop_ai_markers'], expected_defaults)
+        self.assertEqual(SettingsIn(agent_backend='claude').anti_loop_ai_markers, expected_defaults)
+
+        default_guard = LoopGuard(self.base_cfg(anti_loop_enabled=True))
+        for text in (
+            '好的，已处理\nAI回复',
+            '已收到，稍后反馈\n某人-bot',
+            '已收到，稍后反馈\nAlice-Bot',
+            '已处理完毕\n\n某人Bot',
+            '已处理完毕\n\nHelperBot',
+            '已处理完毕\n小助手 bot',
+            '已处理 —— 某人Bot',
+            '收到 -- HelperBot',
+        ):
+            with self.subTest(positive=text):
+                self.assertTrue(default_guard.is_likely_ai({'content': text}), f'应识别为 AI: {text!r}')
+
+        # 包含短 ASCII marker "bot" 与自定义 marker 时，也不能误伤普通英文单词
+        strict_guard = LoopGuard(self.base_cfg(
+            anti_loop_enabled=True,
+            anti_loop_ai_markers=[*expected_defaults, 'bot', 'CustomBotRelay'],
+        ))
+        self.assertTrue(strict_guard.is_likely_ai({'content': '来自 CustomBotRelay 的同步消息'}))
+        self.assertTrue(strict_guard.is_likely_ai({'content': '这是 bot 自动回复'}))
+
+        for safe_text in (
+            '请看页面 bottom 位置的按钮',
+            '前端页面用 bootstrap 搭好了',
+            '测试服务器需要 reboot 一下',
+            '那个 robot 定时任务跑完了吗',
+            '帮我检查一下 robot',
+            '请把 margin-bottom 改成 12px',
+            '说明 -- 请看页面 bottom 并 reboot robot',
+            '需求同步 —— 请确认 email 和 main 分支',
+        ):
+            with self.subTest(negative=safe_text):
+                self.assertFalse(default_guard.is_likely_ai({'content': safe_text}), f'默认规则误伤: {safe_text!r}')
+                self.assertFalse(strict_guard.is_likely_ai({'content': safe_text}), f'含 bot 词时误伤: {safe_text!r}')
+
+    def test_default_instructions_context_and_redlines(self):
+        self.assertIn('lark messages', INSTRUCTIONS)
+        self.assertIn('--limit 15', INSTRUCTIONS)
+        self.assertIn('主动追问', INSTRUCTIONS)
+        self.assertIn('复现步骤', INSTRUCTIONS)
+        self.assertIn('<chat_rules>', INSTRUCTIONS)
+        self.assertIn('不重复', INSTRUCTIONS)
+        self.assertIn('高危操作', INSTRUCTIONS)
+        self.assertIn('排期', INSTRUCTIONS)
+        self.assertIn('不可逆', INSTRUCTIONS)
+        self.assertIn('编造', INSTRUCTIONS)
 
     def test_courtesy_echo_suppression(self):
         guard = LoopGuard(self.base_cfg(anti_loop_enabled=True))

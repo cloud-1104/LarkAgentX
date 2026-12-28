@@ -19,6 +19,42 @@ _COURTESY_EXACT = {
     '👍', '👌', '🙏', '🤝', '✅', '😊', '😄',
 }
 _STRIP_PUNCT = re.compile(r'[\s,.!?;:~，。！？；：、~～—\-_()（）\[\]【】"\'‘’“”]+')
+_SHORT_ASCII_MARKER = re.compile(r'^[a-z0-9]{1,4}$')
+_PREFIXED_SHORT_ASCII_MARKER = re.compile(r'^[-_/\s]+[a-z0-9]{1,4}$')
+_SIG_SEP = re.compile(r'(?:——|--)')
+_TAIL_AI_KW = re.compile(
+    r'(?:分身|助理|助手|机器人|🤖|(?<![a-z0-9])(?:ai|bot)(?![a-z0-9]))',
+    re.I,
+)
+_BOT_TAG_END = re.compile(
+    r'(?:^|[\s\-—_/|·•\[\(（【])([^\s\-—_/|·•\[\(（【\]\)）】]{0,20})([bB][oO][tT])[\]\)）】\s]*$'
+)
+_NON_BOT_WORDS = frozenset({'robot', 'abbot', 'turbot', 'sabot', 'cabot', 'talbot'})
+_SENTENCE_PUNCT = re.compile(r'[？?！!。，,；;]')
+
+
+def _match_marker(marker: str, content_low: str) -> bool:
+    if _SHORT_ASCII_MARKER.match(marker):
+        return bool(re.search(rf'(?<![a-z0-9]){re.escape(marker)}(?![a-z0-9])', content_low))
+    if _PREFIXED_SHORT_ASCII_MARKER.match(marker):
+        return bool(re.search(rf'{re.escape(marker)}(?![a-z0-9])', content_low))
+    return marker in content_low
+
+
+def _has_bot_tag_end(text: str, *, allow_bare_bot: bool = False, allow_plain_ascii_prefix: bool = False) -> bool:
+    m = _BOT_TAG_END.search(text)
+    if not m:
+        return False
+    prefix, bot_word = m.group(1), m.group(2)
+    if (prefix + bot_word).lower() in _NON_BOT_WORDS:
+        return False
+    if not prefix:
+        return allow_bare_bot
+    if not prefix.isascii():
+        return True
+    if bot_word == 'Bot' or (bot_word == 'BOT' and not prefix.isupper()):
+        return True
+    return allow_plain_ascii_prefix
 
 
 class LoopGuard:
@@ -44,12 +80,35 @@ class LoopGuard:
             return False
         low = content.lower()
         for m in self._markers():
-            if m in low:
+            if _match_marker(m, low):
                 return True
-        # 常见末尾署名形态: "—— xxx" 且含机器人/分身/AI 词样
-        tail = low[-80:]
-        if ('——' in tail or '--' in tail) and any(k in tail for k in ('ai', 'bot', '分身', '助理', '助手', '机器人')):
-            return True
+        # 常见末尾署名形态: "—— xxx" / "-- xxx" 且含机器人/分身/AI/Bot 词样(带边界避免误伤 bottom/robot 等词)
+        tail = content[-80:]
+        seps = list(_SIG_SEP.finditer(tail))
+        if seps:
+            after_sep = tail[seps[-1].end():].strip()
+            if after_sep and (
+                _TAIL_AI_KW.search(after_sep)
+                or _has_bot_tag_end(after_sep, allow_bare_bot=True, allow_plain_ascii_prefix=True)
+            ):
+                return True
+        # 无分隔符的末尾独立 Bot 署名行: 如 "某人Bot"、"xxxBot"、"xxx-bot"、"小助手 bot"
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        if lines:
+            last_line = lines[-1]
+            if len(last_line) <= 32 and not _SENTENCE_PUNCT.search(last_line):
+                is_multiline_sig = len(lines) >= 2
+                is_single_token = not re.search(r'\s', last_line.strip('[]【】()（）'))
+                allow_bare = (
+                    (is_multiline_sig and len(last_line) <= 24)
+                    or bool(re.search(r'[\-_—\[\(（【]\s*bot[\]\)）】\s]*$', last_line, re.I))
+                )
+                if _has_bot_tag_end(
+                    last_line,
+                    allow_bare_bot=allow_bare,
+                    allow_plain_ascii_prefix=(is_multiline_sig and is_single_token and len(last_line) <= 24),
+                ):
+                    return True
         return False
 
     def _strip_signature(self, text: str) -> str:
